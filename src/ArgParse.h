@@ -56,6 +56,7 @@ extern cl::opt<std::string> TargetPolicy;
 extern cl::opt<std::string> SimtMathMode;
 extern cl::opt<std::string> TargetRecipe;
 extern cl::opt<std::string> FrontendCompat;
+extern cl::opt<bool> DriverModule;
 extern cl::opt<bool> StandaloneDeviceExecutable;
 extern cl::opt<std::string> StandaloneCannRoot;
 extern cl::opt<std::string> MigrationReceiptPath;

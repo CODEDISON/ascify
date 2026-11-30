@@ -667,6 +667,14 @@ class RuntimeManager {
     if (initialization_status_ != ACL_SUCCESS) {
       return initialization_status_;
     }
+    for (size_t index = 0; index < active_device_count_; ++index) {
+      auto &binding = active_devices_[index];
+      if (binding.device == device && binding.context != nullptr) {
+        const aclError destroyed = aclrtDestroyContext(binding.context);
+        if (destroyed != ACL_SUCCESS) return destroyed;
+        binding.context = nullptr;
+      }
+    }
     const aclError status = aclrtResetDevice(device);
     if (status == ACL_SUCCESS) {
       for (size_t index = 0; index < active_device_count_; ++index) {
@@ -683,7 +691,7 @@ class RuntimeManager {
   }
 
   void shutdown() noexcept {
-    int32_t devices[kTrackedDeviceCapacity] = {};
+    BoundDevice devices[kTrackedDeviceCapacity] = {};
     size_t device_count = 0;
     bool finalize = false;
     {
@@ -692,7 +700,7 @@ class RuntimeManager {
       shutdown_ = true;
       device_count = active_device_count_;
       for (size_t index = 0; index < device_count; ++index) {
-        devices[index] = active_devices_[index].device;
+        devices[index] = active_devices_[index];
       }
       active_device_count_ = 0;
       finalize = owns_acl_initialization_;
@@ -705,7 +713,11 @@ class RuntimeManager {
     // aclInit that this compatibility layer successfully owned.
     while (device_count != 0) {
       --device_count;
-      (void)aclrtResetDevice(devices[device_count]);
+      const auto &binding = devices[device_count];
+      // The SIMT printf FIFO is owned by this context. Drain and destroy
+      // it before resetting its device or unloading CANN's formatter.
+      if (binding.context) (void)aclrtDestroyContext(binding.context);
+      (void)aclrtResetDevice(binding.device);
     }
     if (finalize) { (void)aclFinalize(); }
  }
@@ -2514,8 +2526,21 @@ using cudaMemPool_t = cudaMemPoolOpaque *;
 
 enum cudaMemPoolAttr { cudaMemPoolAttrReleaseThreshold = 0x1 };
 
-inline constexpr aclrtDevAttr cudaDevAttrMemoryPoolsSupported =
-    static_cast<aclrtDevAttr>(79000003U);
+enum class EmulatedDeviceAttr : int {
+  ComputeMajor = -1, ComputeMinor = -2, CooperativeLaunch = -3,
+  GpuOverlap = -4, MemoryPools = -5, LocalityCount = -6, LocalityCores = -7
+};
+class cudaDeviceAttr {
+ public:
+  constexpr cudaDeviceAttr() = default;
+  constexpr cudaDeviceAttr(aclrtDevAttr attr) : value_(static_cast<int>(attr)) {}
+  constexpr cudaDeviceAttr(EmulatedDeviceAttr attr) : value_(static_cast<int>(attr)) {}
+  constexpr bool operator==(cudaDeviceAttr other) const { return value_ == other.value_; }
+  constexpr explicit operator int() const { return value_; }
+ private:
+  int value_ = 0;
+};
+inline constexpr cudaDeviceAttr cudaDevAttrMemoryPoolsSupported = EmulatedDeviceAttr::MemoryPools;
 
 template <typename T>
 inline aclError cudaMallocAsync(T **ptr, size_t size, aclrtStream stream) {
@@ -4208,8 +4233,8 @@ inline int sampleFindCudaDevice(int argc, const char** argv) {
 // Device-global, sense-reversing grid barrier state. Every observation and
 // update goes through device atomics, so all co-resident blocks observe a
 // coherent epoch without relying on plain-store visibility across cores.
-__aicore__ unsigned int asc_grid_barrier_count = 0;
-__aicore__ unsigned int asc_grid_barrier_sense = 0;
+inline __aicore__ unsigned int asc_grid_barrier_count = 0;
+inline __aicore__ unsigned int asc_grid_barrier_sense = 0;
 
 // Cooperative grid-wide rendezvous for co-resident blocks (the cooperative
 // occupancy advice is the admission contract; a grid larger than what can be
@@ -4242,25 +4267,21 @@ __aicore__ ASCIFY_FORCEINLINE void grid_barrier_sync(unsigned) {
 #endif
 
 struct UnsupportedCudaSmAttribute {};
-inline constexpr aclrtDevAttr cudaDevAttrComputeCapabilityMajor =
-    static_cast<aclrtDevAttr>(79000001U);
-inline constexpr aclrtDevAttr cudaDevAttrComputeCapabilityMinor =
-    static_cast<aclrtDevAttr>(79000002U);
-inline constexpr aclrtDevAttr cudaDevAttrCooperativeLaunch =
-    static_cast<aclrtDevAttr>(79000003U);
+inline constexpr cudaDeviceAttr cudaDevAttrComputeCapabilityMajor = EmulatedDeviceAttr::ComputeMajor;
+inline constexpr cudaDeviceAttr cudaDevAttrComputeCapabilityMinor = EmulatedDeviceAttr::ComputeMinor;
+inline constexpr cudaDeviceAttr cudaDevAttrCooperativeLaunch = EmulatedDeviceAttr::CooperativeLaunch;
 // GpuOverlap is answered by the same reviewed-capability policy as the
 // epoch pair: aclrt has no such enum member, and cudaMemcpyAsync traffic on
 // independent streams overlapping kernel execution was verified on this
 // target, so the selector reports that reviewed capability.
-inline constexpr aclrtDevAttr cudaDevAttrGpuOverlap =
-    static_cast<aclrtDevAttr>(79000004U);
+inline constexpr cudaDeviceAttr cudaDevAttrGpuOverlap = EmulatedDeviceAttr::GpuOverlap;
 
 // The capability-epoch pair documented on cudaDeviceProp (7.0) is also the
 // value these selector tags report: the reviewed SIMT admission set, not an
 // NVIDIA SM hardware readout (CANN exposes none). Every other SM-shaped
 // attribute stays unsupported and carries no fabricated number.
 
-inline aclError cudaDeviceGetAttribute(int* value, aclrtDevAttr attribute, int device) {
+inline aclError cudaDeviceGetAttribute(int* value, cudaDeviceAttr attribute, int device) {
   if (value == nullptr || device < 0) { return ACL_ERROR_RT_PARAM_INVALID; }
 
   // The capability-epoch selector tags are Ascify-private encodings: they
@@ -4272,8 +4293,8 @@ inline aclError cudaDeviceGetAttribute(int* value, aclrtDevAttr attribute, int d
   // CUDA 13.4 locality domains: this target is one locality domain (the
   // whole vector-core cluster), so the count is 1 and the per-domain SM
   // count equals the reviewed vector-core occupancy answer.
-  if (attribute == static_cast<aclrtDevAttr>(79000011U)) { *value = 1; return ACL_SUCCESS; }
-  if (attribute == static_cast<aclrtDevAttr>(79000012U)) {
+  if (attribute == EmulatedDeviceAttr::LocalityCount) { *value = 1; return ACL_SUCCESS; }
+  if (attribute == EmulatedDeviceAttr::LocalityCores) {
     int64_t cores = 0;
     const aclError q = aclrtGetDeviceInfo(0, ACL_DEV_ATTR_VECTOR_CORE_NUM, &cores);
     if (q != ACL_SUCCESS) return q;
@@ -4293,9 +4314,11 @@ inline aclError cudaDeviceGetAttribute(int* value, aclrtDevAttr attribute, int d
     return detail::rememberLifecycleError(initialized);
   }
 
+  const int native = static_cast<int>(attribute);
+  if (native < 0) return ACL_ERROR_RT_PARAM_INVALID;
   int64_t raw_value = 0;
   const aclError status =
-      aclrtGetDeviceInfo(static_cast<uint32_t>(device), attribute, &raw_value);
+      aclrtGetDeviceInfo(static_cast<uint32_t>(device), static_cast<aclrtDevAttr>(native), &raw_value);
   if (status == ACL_SUCCESS) { *value = static_cast<int>(raw_value); }
   return status;
 }
@@ -4502,7 +4525,8 @@ using CUdevice = int32_t;
 using CUcontext = void *;
 using CUmodule = drv::ModuleHandle *;
 using CUfunction = const drv::KernelEntry *;
-using CUdeviceptr = void *;
+using CUdeviceptr = unsigned long long;
+static_assert(sizeof(CUdeviceptr) == sizeof(void *), "CUDA driver address width");
 using CUstream = aclrtStream;
 // CUDA 13 context-creation parameter block; the epoch context needs none of
 // it, so the translated sample object is an inert carrier.
@@ -4968,10 +4992,15 @@ inline aclError cuModuleLoadData(CUmodule *module, const void *image) {
 
 inline aclError cuMemAlloc(CUdeviceptr *pointer, size_t bytes) {
   if (pointer == nullptr) { return ACL_ERROR_RT_PARAM_INVALID; }
-  return cudaMalloc(pointer, bytes);
+  void *address = nullptr;
+  const aclError status = cudaMalloc(&address, bytes);
+  if (status == ACL_SUCCESS) *pointer = reinterpret_cast<CUdeviceptr>(address);
+  return status;
 }
 
-inline aclError cuMemFree(CUdeviceptr pointer) { return cudaFree(pointer); }
+inline aclError cuMemFree(CUdeviceptr pointer) {
+  return cudaFree(reinterpret_cast<void *>(pointer));
+}
 
 // CUDA's synchronous Driver copies are ordered against the legacy default
 // stream: a copy observes every task that was submitted before it. The ACL
@@ -4984,7 +5013,7 @@ inline aclError cuMemcpyHtoD(CUdeviceptr destination, const void *source,
   if (ready != ACL_SUCCESS) { return ready; }
   const aclError drained = aclrtSynchronizeDevice();
   if (drained != ACL_SUCCESS) { return drained; }
-  return aclrtMemcpy(destination, bytes, source, bytes,
+  return aclrtMemcpy(reinterpret_cast<void *>(destination), bytes, source, bytes,
                      ACL_MEMCPY_HOST_TO_DEVICE);
 }
 
@@ -4994,7 +5023,7 @@ inline aclError cuMemcpyDtoH(void *destination, CUdeviceptr source,
   if (ready != ACL_SUCCESS) { return ready; }
   const aclError drained = aclrtSynchronizeDevice();
   if (drained != ACL_SUCCESS) { return drained; }
-  return aclrtMemcpy(destination, bytes, source, bytes,
+  return aclrtMemcpy(destination, bytes, reinterpret_cast<const void *>(source), bytes,
                      ACL_MEMCPY_DEVICE_TO_HOST);
 }
 
@@ -5524,6 +5553,29 @@ inline aclError cudaOccupancyMaxPotentialBlockSizeMaxThreads(
       &detail::PotentialBlockSizeUbModel<UnaryFunction>::apply, &ub_per_block);
 }
 
+// A forwarded recipe helper may be instantiated in another translation unit.
+ // Carry the proved bound in its argument type so a bare function pointer
+ // cannot instantiate that helper's occupancy operation.
+template <unsigned Bound, class Kernel>
+struct OccupancyKernel {
+  Kernel function;
+};
+
+template <unsigned Bound, class Kernel>
+inline OccupancyKernel<Bound, Kernel> bindOccupancyKernel(Kernel function) {
+  static_assert(std::is_pointer<Kernel>::value &&
+                std::is_function<typename std::remove_pointer<Kernel>::type>::value,
+                "occupancy requires a function pointer");
+  return {function};
+}
+
+template <unsigned Bound, class Kernel>
+inline aclError cudaOccupancyForBoundKernel(int *blocks, OccupancyKernel<Bound, Kernel> kernel,
+                                            int threads, size_t shared) {
+  return cudaOccupancyMaxActiveBlocksPerMultiprocessorMaxThreads<Bound>(
+      blocks, kernel.function, threads, shared);
+}
+
 // beta3 does not expose CUDA-style per-kernel static/dynamic UB metadata.
 // Static shared usage is conservatively reported as zero; setting the dynamic
 // limit is a successful no-op because launch-time UB size remains authoritative.
@@ -5808,13 +5860,10 @@ struct cudaDevResourceDesc;  // opaque descriptor
 using cudaDevResourceDesc_t = cudaDevResourceDesc *;
 using cudaExecutionContext_t = void *;
 
-// CUDA 13.4 locality-domain selectors: Ascify-private aclrtDevAttr tags
-// (same convention as the capability-epoch pair), answered in-process by
-// cudaDeviceGetAttribute instead of being forwarded to aclrt.
-inline constexpr aclrtDevAttr cudaDevAttrLocalityDomainCount =
-    static_cast<aclrtDevAttr>(79000011U);
-inline constexpr aclrtDevAttr cudaDevAttrLocalityDomainMultiprocessorCount =
-    static_cast<aclrtDevAttr>(79000012U);
+// The CUDA locality-domain selectors share the private compatibility domain
+// used by the compute-capability selectors.
+inline constexpr cudaDeviceAttr cudaDevAttrLocalityDomainCount = EmulatedDeviceAttr::LocalityCount;
+inline constexpr cudaDeviceAttr cudaDevAttrLocalityDomainMultiprocessorCount = EmulatedDeviceAttr::LocalityCores;
 
 
 inline aclError cudaDeviceGetDevResource(int device, cudaDevResource *resource,

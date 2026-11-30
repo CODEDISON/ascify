@@ -1588,6 +1588,25 @@ bool ascifySourceWithLocalHeaderClosure(
                                  "macro/declaration context is not replayed)");
       break;
     }
+    if (headerContext.leadingPragmaOnce) {
+      // Separate root bundles are distinct files to the target preprocessor.
+      // Preserve the once identity of the canonical original across bundles.
+      std::string translated;
+      const std::string digest = inputSha256(node.sourcePath);
+      if (digest.empty() || !readFile(pathString(stagedHeader), translated)) {
+        plan.markFailed(index, "cannot identify translated pragma-once header");
+        break;
+      }
+      const std::string guard = "ASCIFY_LOCAL_HEADER_ONCE_" + digest;
+      std::ofstream out(stagedHeader, std::ios::binary | std::ios::trunc);
+      out << "#ifndef " << guard << "\n#define " << guard << "\n"
+          << translated << "\n#endif\n";
+      out.close();
+      if (!out) {
+        plan.markFailed(index, "cannot stage translated pragma-once header");
+        break;
+      }
+    }
     if (!plan.sealKernelThreadBoundPolicies(node.sourcePath, node.artifactPath,
             pathString(stagedHeader), headerContext.appliedKernelThreadBoundPolicies)) {
       plan.markFailed(index, "kernel-bound selected-header annotation was not sealed");

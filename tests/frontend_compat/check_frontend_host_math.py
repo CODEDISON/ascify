@@ -323,9 +323,9 @@ int main(){
         native_compat = native / "ascify/ascify_cuda_compat.hpp"
         compat = isolated / "ascify/ascify_cuda_compat.hpp"
         frozen = compat.read_bytes()
-        assert len(frozen) == 236115
+        assert len(frozen) == 248900
         assert hashlib.sha256(frozen).hexdigest() == (
-            "c52d7b004bc8e0fef54cf1f7fc212cbaa16be17314c257c1af6edfd912a1cee3")
+            "0f270a29766182d1a019528de13814537f0e4232ac2c9563c5f480463ba4cef4")
         # The symbol-registration macro is itself a protected output spelling.
         # Do not change the product trust boundary to admit that transitive
         # macro as caller input. Only this parser fixture replaces that leaf.

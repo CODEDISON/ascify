@@ -853,12 +853,12 @@ bool isExactAscifyCudaCompatPath(llvm::StringRef path) {
   if (!bufferOrError)
     return false;
   const llvm::StringRef contents = (*bufferOrError)->getBuffer();
-  if (contents.size() != 246693)
+  if (contents.size() != 248900)
     return false;
 #if LLVM_VERSION_MAJOR >= 13
   return sha256Equals(
       contents,
-      "e9430a157d05caab9c0835d79d1eb79d8aae7db4435bc3ba84b2c8556802b5eb");
+      "0f270a29766182d1a019528de13814537f0e4232ac2c9563c5f480463ba4cef4");
 #else
   return contents.contains("#ifndef ASCIFY_ASCIFY_CUDA_COMPAT_HPP") &&
          contents.contains("inline void sampleCheckCudaErrors(") &&
@@ -885,12 +885,12 @@ bool locationComesFromAscifyCudaCompat(
   bool invalidBuffer = false;
   const llvm::StringRef contents =
       sourceManager.getBufferData(file, &invalidBuffer);
-  if (invalidBuffer || contents.size() != 246693)
+  if (invalidBuffer || contents.size() != 248900)
     return false;
 #if LLVM_VERSION_MAJOR >= 13
   return sha256Equals(
       contents,
-      "c52d7b004bc8e0fef54cf1f7fc212cbaa16be17314c257c1af6edfd912a1cee3");
+      "0f270a29766182d1a019528de13814537f0e4232ac2c9563c5f480463ba4cef4");
 #else
   return contents.contains("#ifndef ASCIFY_ASCIFY_CUDA_COMPAT_HPP") &&
          contents.contains("inline void sampleCheckCudaErrors(") &&
@@ -1655,7 +1655,9 @@ void AscifyAction::FindAndReplace(StringRef name,
   auto &SM = getCompilerInstance().getSourceManager();
   ct::Replacement Rep(SM, sl, name.size(), repName.str());
   clang::FullSourceLoc fullSL(sl, SM);
-  insertReplacement(Rep, fullSL);
+  if (insertReplacement(Rep, fullSL) && found->second.apiType == API_DRIVER &&
+      repName.starts_with("ascify::"))
+    needsCudaCompatHeader = true;
 }
 
 namespace {
@@ -2153,13 +2155,13 @@ static bool physicalParentHostSystemMacro(
   return false;
 }
 
-static bool isConfiguredCudaRuntimeApiPath(llvm::StringRef path,
-                                           clang::SourceManager &source) {
+static bool isConfiguredCudaHeader(llvm::StringRef path, llvm::StringRef name,
+                                   clang::SourceManager &source) {
   if (!pathIsWithinConfiguredCudaInclude(path))
     return false;
   llvm::SmallString<256> expected(CudaPath.getValue()), physicalExpected,
       physicalActual;
-  llvm::sys::path::append(expected, "include", "cuda_runtime_api.h");
+  llvm::sys::path::append(expected, "include", name);
   if (llvm::sys::fs::real_path(expected, physicalExpected) ||
       llvm::sys::fs::real_path(path, physicalActual) ||
       physicalExpected != physicalActual)
@@ -2177,30 +2179,14 @@ static bool isConfiguredCudaRuntimeApiPath(llvm::StringRef path,
 #endif
 }
 
-// Host C++ has no forced CUDA wrapper. Authenticate this additional direct
-// Runtime umbrella root before its early builtin/channel headers are entered.
-static bool isConfiguredCudaRuntimeHeaderPath(llvm::StringRef path,
+static bool isConfiguredCudaRuntimeApiPath(llvm::StringRef path,
                                            clang::SourceManager &source) {
-  if (!pathIsWithinConfiguredCudaInclude(path))
-    return false;
-  llvm::SmallString<256> expected(CudaPath.getValue()), physicalExpected,
-      physicalActual;
-  llvm::sys::path::append(expected, "include", "cuda_runtime.h");
-  if (llvm::sys::fs::real_path(expected, physicalExpected) ||
-      llvm::sys::fs::real_path(path, physicalActual) ||
-      physicalExpected != physicalActual)
-    return false;
-#if LLVM_VERSION_MAJOR >= 10
-  auto file = source.getFileManager().getFileRef(path);
-  if (!file) {
-    llvm::consumeError(file.takeError());
-    return false;
-  }
-  return physicalSourceFileMatches(physicalExpected, file->getFileEntry(), source);
-#else
-  const auto file = source.getFileManager().getFile(path);
-  return file && physicalSourceFileMatches(physicalExpected, **file, source);
-#endif
+  return isConfiguredCudaHeader(path, "cuda_runtime_api.h", source);
+}
+
+static bool isConfiguredCudaRuntimeHeaderPath(llvm::StringRef path,
+                                              clang::SourceManager &source) {
+  return isConfiguredCudaHeader(path, "cuda_runtime.h", source);
 }
 
 static bool verifiedFrontendCgFile(
@@ -5581,6 +5567,14 @@ bool AscifyAction::RewriteToken(clang::Lexer &, clang::Token &tok) {
   const auto &boundSource = getCompilerInstance().getSourceManager();
   if (boundSource.isWrittenInMainFile(tok.getLocation())) {
     const auto offset = boundSource.getFileOffset(tok.getLocation());
+    if ((name == "cudaDevAttrComputeCapabilityMajor" || name == "cudaDevAttrComputeCapabilityMinor") &&
+        provedSmSelectorOffsets.count(offset)) {
+      if (!insertReplacement(ct::Replacement(boundSource, tok.getLocation(), name.size(),
+                                             "::ascify::" + name.str()),
+                             clang::FullSourceLoc(tok.getLocation(), boundSource)))
+        cudaRuntimeApiBoundaryFailed = true;
+      return false;
+    }
     const auto policy = kernelThreadBoundPlan.policyQualifiers.find(offset);
     const auto occupancy = kernelThreadBoundPlan.occupancyCallees.find(offset);
     std::string target;
@@ -7311,6 +7305,10 @@ void AscifyAction::InclusionDirective(clang::SourceLocation hash_loc,
           SM.getLocForStartOfFile(SM.getMainFileID()).getLocWithOffset(
               physicalLineBegin(mainBytes, SM.getFileOffset(hash_loc))).getRawEncoding());
   }
+  if (file_name == "builtin_types.h" &&
+      (!directRange || !directSpelling || module != nullptr ||
+       !isConfiguredCudaHeader(resolved_file_name, file_name, SM)))
+    return;
   if (file_name == "cuda_runtime_api.h") {
     // A recursive closure translates a selected header as its own main file.
     // Its ordinary whole-file guard is preserved in the emitted header. No
@@ -7767,6 +7765,18 @@ void AscifyAction::PragmaDirective(
   const unsigned lineBegin = physicalLineBegin(buffer, offset);
   const auto lineEnd = buffer.find_first_of("\r\n", lineBegin);
   const auto physicalLine = buffer.slice(lineBegin, lineEnd);
+  if (localHeaderContext && localHeaderContext->depth > 0 &&
+      sourceManager.isWrittenInMainFile(fileLocation) && preprocessorConditionalDepth == 0 &&
+      hasExactDirectiveTokens(physicalLine, {"#", "pragma", "once"})) {
+    clang::Lexer lexer(sourceManager.getLocForStartOfFile(file),
+                       getCompilerInstance().getLangOpts(), buffer.begin(),
+                       buffer.begin(), buffer.end());
+    clang::Token first;
+    lexer.LexFromRawLexer(first);
+    if (first.is(clang::tok::hash) &&
+        physicalLineBegin(buffer, sourceManager.getFileOffset(first.getLocation())) == lineBegin)
+      localHeaderContext->leadingPragmaOnce = true;
+  }
   if (localHeaderContext != nullptr && localHeaderContext->inputEvidence != nullptr &&
       !hasExactDirectiveTokens(physicalLine, {"#", "pragma", "once"})) {
     // User line directives are excluded before this evidence can authorize
@@ -9336,8 +9346,7 @@ bool AscifyAction::rewriteUnsupportedCudaSmAttribute(
     const mat::MatchFinder::MatchResult &Result) {
   const auto *call = Result.Nodes.getNodeAs<clang::CallExpr>(sProvenGlobalAtomicCall);
   if (call == nullptr || Result.Context == nullptr || Result.SourceManager == nullptr ||
-      call->getNumArgs() != 3 || call->isTypeDependent() || call->isValueDependent() ||
-      getCompilerInstance().getPreprocessorOpts().RetainExcludedConditionalBlocks)
+      call->getNumArgs() != 3 || call->isTypeDependent() || call->isValueDependent())
     return false;
   auto &source = *Result.SourceManager;
   const auto *callee = call->getDirectCallee();
@@ -9364,8 +9373,24 @@ bool AscifyAction::rewriteUnsupportedCudaSmAttribute(
   if (declaration.isInvalid() ||
       !cudaRuntimeApiSdkFileIds.count(source.getFileID(declaration).getHashValue()))
     return false;
-  const auto begin = reference->getLocation();
-  if (begin.isInvalid() || begin.isMacroID() || !source.isWrittenInMainFile(begin))
+  auto begin = reference->getLocation();
+  if (begin.isMacroID()) {
+    const auto expansion = source.getExpansionLoc(begin);
+    if (!source.isWrittenInMainFile(expansion)) return false;
+    const auto invocation = source.getFileOffset(expansion);
+    const bool checked = std::any_of(nvidiaSampleHelperMacroCandidates.begin(),
+        nvidiaSampleHelperMacroCandidates.end(), [&](const auto &candidate) {
+          return candidate.kind == NvidiaSampleHelperMacroKind::CheckCudaErrors &&
+              candidate.invocationRange.file == source.getFileID(expansion) &&
+              candidate.invocationRange.beginOffset == invocation;
+        });
+    if (!checked) return false;
+    while (begin.isMacroID()) {
+      if (!source.isMacroArgExpansion(begin)) return false;
+      begin = source.getImmediateSpellingLoc(begin);
+    }
+  }
+  if (begin.isInvalid() || !source.isWrittenInMainFile(begin))
     return false;
   const auto &options = getCompilerInstance().getLangOpts();
   const auto end = clang::Lexer::getLocForEndOfToken(begin, 0, source, options);
@@ -9375,9 +9400,7 @@ bool AscifyAction::rewriteUnsupportedCudaSmAttribute(
     return false;
   // Only this verified API operand becomes a nonnumeric selector. All enum
   // reflection/arithmetic/assignments elsewhere retain their CUDA spelling.
-  ct::Replacement edit(source, begin, spelling.size(), "::ascify::" + name.str());
-  if (!insertSemanticReplacement(edit, clang::FullSourceLoc(begin, source), begin, end))
-    return false;
+  provedSmSelectorOffsets.insert(source.getFileOffset(begin));
   needsCudaCompatHeader = true;
   return true;
 }
@@ -9398,8 +9421,16 @@ bool AscifyAction::trustedKernelBoundQualifier(llvm::StringRef name,
     const auto *info = preprocessor.getMacroDefinitionAtLoc(identifier, location).getMacroInfo();
     if (!info) return false;
     const auto file = source.getFileID(source.getSpellingLoc(info->getDefinitionLoc()));
-    if (file.isInvalid() || (!cudaRuntimeApiSdkFileIds.count(file.getHashValue()) &&
-                            !isOwnedCudaCompilerInput(file, compiler))) return false;
+    if (file.isInvalid()) return false;
+    if (!cudaRuntimeApiSdkFileIds.count(file.getHashValue()) && !isOwnedCudaCompilerInput(file, compiler)) {
+      // Rowwise recipes use a configured include overlay. Authenticate the
+      // physical SDK qualifier provider and its parsed bytes through that root.
+      llvm::SmallString<256> path(CudaPath.getValue());
+      llvm::sys::path::append(path, "include", "crt", "host_defines.h");
+      const auto *entry = source.getFileEntryForID(file);
+      if (TargetRecipe != "dav-3510-rowwise-simd-v1" || !entry ||
+          !physicalSourceFileMatches(path, *entry, source)) return false;
+    }
     for (const auto &token : info->tokens()) {
       if (token.is(clang::tok::hash) || token.is(clang::tok::hashhash)) return false;
       const auto *dependency = token.getIdentifierInfo();
@@ -10374,23 +10405,40 @@ bool AscifyAction::rewriteDeviceCdpLaunch(
   const auto components = [&](const clang::Expr *expression,
                               std::string &x, std::string &y,
                               std::string &z) {
-    // The launch configuration operands are scalars in these samples (a
-    // 1-D grid/block); the CUDA implicit dim3 materialization is an inline
-    // constructor whose unsigned parameters are outside the target's
-    // inline admission, so record the scalar components directly.
-    const clang::Expr *value = expression->IgnoreParenImpCasts();
-    while (const auto *constructed =
-               llvm::dyn_cast<clang::CXXConstructExpr>(value)) {
-      if (constructed->getNumArgs() < 1) return false;
-      value = constructed->getArg(0)->IgnoreParenImpCasts();
+    const auto isDim3 = [&](clang::QualType type) {
+      const auto *record = type->getAsCXXRecordDecl();
+      return record && record->getQualifiedNameAsString() == "dim3" &&
+          isConfiguredCudaHeader(source.getFilename(record->getLocation()),
+                                 "vector_types.h", source);
+    };
+    std::string *const result[] = {&x, &y, &z};
+    x = y = z = "1u";
+    const clang::Expr *value = expression->IgnoreUnlessSpelledInSource();
+    // IgnoreUnlessSpelledInSource keeps an explicitly written dim3(...).
+    if (const auto *cast = llvm::dyn_cast<clang::CXXFunctionalCastExpr>(value))
+      value = cast->getSubExpr()->IgnoreParenImpCasts();
+    if (const auto *ctor = llvm::dyn_cast<clang::CXXConstructExpr>(value)) {
+      if (!isDim3(ctor->getType()) || ctor->getNumArgs() > 3) return false;
+      if (!ctor->getConstructor()->isCopyOrMoveConstructor()) {
+        for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
+          const auto *arg = ctor->getArg(i);
+          if (llvm::isa<clang::CXXDefaultArgExpr>(arg)) continue;
+          const auto *component = arg->IgnoreParenImpCasts();
+          if (!component->getType()->isArithmeticType()) return false;
+          *result[i] = "(" + text(component) + ")";
+        }
+        return true;
+      }
+      value = ctor->getArg(0)->IgnoreParenImpCasts();
     }
-    const auto valueType = value->getType();
-    if (valueType.isNull() || !valueType->isBuiltinType() ||
-        !valueType->isArithmeticType())
-      return false;
-    x = "(" + text(value) + ")";
-    y = "0u";
-    z = "0u";
+    if (value->getType()->isArithmeticType()) {
+      x = "(" + text(value) + ")";
+      return true;
+    }
+    if (!isDim3(value->getType()) || value->getType().isVolatileQualified() ||
+        !llvm::isa<clang::DeclRefExpr>(value)) return false;
+    const std::string name = "(" + text(value) + ")";
+    x = name + ".x"; y = name + ".y"; z = name + ".z";
     return true;
   };
   std::string gx, gy, gz, bx, by, bz;
@@ -10490,6 +10538,84 @@ bool AscifyAction::rewriteDeviceCdpStreamCall(
   return true;
 }
 
+// Find the execution owner even when the expression initializes a variable.
+static const clang::FunctionDecl *executionOwner(const clang::Stmt *statement,
+                                                  clang::ASTContext &context) {
+  auto node = clang::DynTypedNode::create(*statement);
+  for (;;) {
+    const auto parents = context.getParents(node);
+    if (parents.size() != 1) return nullptr;
+    node = parents[0];
+    if (const auto *fn = node.get<clang::FunctionDecl>()) return fn;
+    if (const auto *lambda = node.get<clang::LambdaExpr>())
+      return lambda->getCallOperator();
+  }
+}
+
+static bool hasDeviceExecution(const clang::FunctionDecl *fn) {
+  while (fn) {
+    for (const auto *p = fn; p; p = p->getTemplateInstantiationPattern()) {
+      const auto *device = p->getAttr<clang::CUDADeviceAttr>();
+      if (p->hasAttr<clang::CUDAGlobalAttr>() || (device && !device->isImplicit()))
+        return true;
+    }
+    const auto *method = llvm::dyn_cast<clang::CXXMethodDecl>(fn);
+    if (!method || !method->getParent()->isLambda()) return false;
+    fn = llvm::dyn_cast_or_null<clang::FunctionDecl>(
+        method->getParent()->getDeclContext());
+  }
+  return false;
+}
+
+// The erase-to-void* operation alone conveys no graph semantics. Match the
+// exact SDK field selected by assignment or by semantic aggregate initialization.
+static bool consumesGraphKernelHandle(const clang::CastExpr *cast,
+                                       clang::ASTContext &context) {
+  if (!cast->getType()->isVoidPointerType()) return false;
+  auto &source = context.getSourceManager();
+  const auto graphField = [&](const clang::FieldDecl *field) {
+    if (!field || field->getName() != "func" ||
+        !field->getType()->isVoidPointerType()) return false;
+    const auto *record = field->getParent();
+    return record->getDeclContext()->getRedeclContext()->isTranslationUnit() &&
+        (record->getName() == "cudaKernelNodeParams" ||
+         record->getName() == "cudaKernelNodeParamsV2") &&
+        isConfiguredCudaHeader(source.getFilename(field->getLocation()), "driver_types.h", source);
+  };
+  const clang::Expr *value = cast;
+  for (;;) {
+    const auto parents = context.getParents(*value);
+    if (parents.size() != 1) return false;
+    if (const auto *op = parents[0].get<clang::BinaryOperator>()) {
+      const auto *member = llvm::dyn_cast<clang::MemberExpr>(op->getLHS()->IgnoreParenImpCasts());
+      return op->getOpcode() == clang::BO_Assign && op->getRHS() == value && member &&
+          graphField(llvm::dyn_cast<clang::FieldDecl>(member->getMemberDecl()));
+    }
+    if (const auto *init = parents[0].get<clang::InitListExpr>()) {
+      if (!init->isSemanticForm()) init = init->getSemanticForm();
+      if (!init) return false;
+      const auto *record = init->getType()->getAsRecordDecl();
+      if (!record) return false;
+      for (const auto *field : record->fields()) {
+        const unsigned index = field->getFieldIndex();
+        if (graphField(field) && index < init->getNumInits() &&
+            init->getInit(index)->IgnoreParenImpCasts() == cast) return true;
+      }
+      return false;
+    }
+    if (const auto *desig = parents[0].get<clang::DesignatedInitExpr>()) {
+      if (desig->getInit() != value || desig->size() != 1) return false;
+      const auto *field = desig->getDesignator(0);
+      return field->isFieldDesignator() && graphField(field->getFieldDecl());
+    }
+    // Only transparent wrappers can carry the cast to the consumer.
+    const auto *next = parents[0].get<clang::Expr>();
+    if (!next || !llvm::isa<clang::ParenExpr, clang::ImplicitCastExpr>(next))
+      return false;
+    value = next;
+  }
+}
+
 // CUDA Graph manual kernel-node bridge. A host-side `(void *)kernel`
 // (or `&kernel`) expression is rewritten to the address of a typed <<<>>>
 // thunk emitted directly after the kernel definition. The compat layer's
@@ -10512,7 +10638,7 @@ bool AscifyAction::rewriteCudaGraphKernelHandle(
       llvm::isa_and_nonnull<clang::CXXStaticCastExpr>(cast) ||
       llvm::isa_and_nonnull<clang::CXXReinterpretCastExpr>(cast) ||
       llvm::isa_and_nonnull<clang::CXXConstCastExpr>(cast);
-  if (!explicitCast) return false;
+  if (!explicitCast || !consumesGraphKernelHandle(cast, context)) return false;
   const clang::Expr *sub = cast->getSubExpr()->IgnoreParenImpCasts();
   const clang::DeclRefExpr *kernelRef = nullptr;
   if (const auto *address = llvm::dyn_cast<clang::UnaryOperator>(sub)) {
@@ -10529,32 +10655,8 @@ bool AscifyAction::rewriteCudaGraphKernelHandle(
       kernel->getTemplatedKind() != clang::FunctionDecl::TK_NonTemplate ||
       kernel->getBody() == nullptr)
     return false;
-  // Host context only: a device or kernel function cannot host the thunk
-  // address (device-side kernel references belong to the CDP path).
-  {
-    // Bounded walk up the semantic parents to the nearest function.
-    const clang::FunctionDecl *owner = nullptr;
-    const auto roots = context.getParents(*cast);
-    std::vector<clang::DynTypedNode> frontier(roots.begin(), roots.end());
-    int hops = 0;
-    while (!frontier.empty() && hops < 96) {
-      std::vector<clang::DynTypedNode> next;
-      for (const auto &node : frontier) {
-        if (const auto *fn = node.get<clang::FunctionDecl>()) {
-          owner = fn;
-          break;
-        }
-        for (const auto &parent : context.getParents(node))
-          next.push_back(parent);
-      }
-      if (owner != nullptr) break;
-      frontier = std::move(next);
-      ++hops;
-    }
-    if (owner != nullptr && (owner->hasAttr<clang::CUDAGlobalAttr>() ||
-                             owner->hasAttr<clang::CUDADeviceAttr>()))
-      return false;
-  }
+  const auto *owner = executionOwner(cast, context);
+  if (!owner || hasDeviceExecution(owner)) return false;
   const clang::SourceLocation definition =
       source.getExpansionLoc(kernel->getLocation());
   const clang::SourceLocation bodyEnd =
@@ -10565,7 +10667,7 @@ bool AscifyAction::rewriteCudaGraphKernelHandle(
     return false;
   const std::string kernelName = kernel->getNameAsString();
   const std::string thunkName = "ascify_graphglue_" + kernelName;
-  if (graphGlueKernels.insert(kernelName).second) {
+  if (!graphGlueKernels.count(kernelName)) {
     // The bridge is emitted with the injected includes block (the same
     // materialization path the CDP replay glue uses). It carries the
     // typed <<<>>> launcher plus a snapshot function that copies the
@@ -10578,18 +10680,9 @@ bool AscifyAction::rewriteCudaGraphKernelHandle(
     stream << "// Ascify graph kernel-node bridge for " << kernelName
            << " (CUDA graph emulation): snapshot-at-add + typed <<<>>> "
               "replay.\n";
-    stream << "ASCIFY_GLOBAL void " << kernelName << "(";
-    bool first = true;
     std::vector<std::string> spellings;
-    for (const auto *parameter : kernel->parameters()) {
-      if (!first) stream << ", ";
-      first = false;
-      const std::string spelling =
-          parameter->getType().getAsString(policy);
-      spellings.push_back(spelling);
-      stream << spelling;
-    }
-    stream << ");\n";
+    for (const auto *parameter : kernel->parameters())
+      spellings.push_back(parameter->getType().getAsString(policy));
     const std::string launcher = thunkName + "_launch";
     const std::string snapshot = thunkName + "_snapshot";
     stream << "namespace {\n"
@@ -10601,19 +10694,26 @@ bool AscifyAction::rewriteCudaGraphKernelHandle(
            << "  unsigned param_count;\n"
            << "};\n"
            << "static void " << launcher
+           << "(unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, "
+              "unsigned, ::aclrtStream, void **);\n";
+    // Define the launcher after the actual kernel, where C linkage, launch
+    // bounds and any ABI completion/default arguments are already in scope.
+    std::string body;
+    llvm::raw_string_ostream launch(body);
+    launch << "\nnamespace {\nstatic void " << launcher
            << "(unsigned gx, unsigned gy, unsigned gz, unsigned bx, "
-              "unsigned by, unsigned bz, unsigned shm, ::aclrtStream s, "
-              "void **kp) {\n"
-           << "  " << kernelName
-           << "<<<dim3(gx, gy, gz), dim3(bx, by, bz), shm, s>>>(";
-    first = true;
+              "unsigned by, unsigned bz, unsigned shm, ::aclrtStream s, void **kp) {\n  "
+           << kernelName << "<<<dim3(gx, gy, gz), dim3(bx, by, bz), shm, s>>>(";
     for (size_t index = 0; index < spellings.size(); ++index) {
-      if (!first) stream << ", ";
-      first = false;
-      stream << "*static_cast<" << spellings[index] << " *>(kp[" << index
-             << "])";
+      if (index) launch << ", ";
+      launch << "*static_cast<" << spellings[index] << " *>(kp[" << index << "])";
     }
-    stream << ");\n}\n";
+    launch << ");\n}\n}\n";
+    launch.flush();
+    const auto after = clang::Lexer::getLocForEndOfToken(bodyEnd, 0, source,
+                                                          context.getLangOpts());
+    if (!after.isFileID() || !insertReplacement(ct::Replacement(source, after, 0, body),
+                                             clang::FullSourceLoc(after, source))) return false;
     stream << "static void " << snapshot
            << "(void **source, void **slots, void *blob) {\n"
            << "  char *base = static_cast<char *>(blob);\n"
@@ -10642,6 +10742,7 @@ bool AscifyAction::rewriteCudaGraphKernelHandle(
            << "}  // namespace\n";
     stream.flush();
     graphGlueText += glue;
+    graphGlueKernels.insert(kernelName);
     needsGraphTextureTypesHeader = true;
   }
   const auto &options = getCompilerInstance().getLangOpts();
@@ -10663,6 +10764,7 @@ bool AscifyAction::rewriteCudaGraphKernelHandle(
     graphKernelHandleOffsets.erase(offset);
     return false;
   }
+  graphKernelReferences.insert(kernelRef);
   static const dppCounter counter = {
       "CUDA graph kernel bridge", CONV_EXECUTION, API_RUNTIME, 0, FULL};
   Statistics::current().incrementCounter(counter,
@@ -10800,16 +10902,23 @@ bool AscifyAction::rewriteDeviceCdpRuntimeCall(
   // Device context gate: these APIs exist on the host too, so the owner
   // chain must actually carry __device__/__global__ (a null owner — e.g.
   // inside a staged virtual buffer — is NOT device evidence here).
-  const auto *owner = enclosingNonLambdaFunction(call, context);
-  const auto deviceOwner = [owner]() {
-    for (const auto *probe = owner; probe != nullptr;
-         probe = probe->getTemplateInstantiationPattern())
-      if (probe->hasAttr<clang::CUDADeviceAttr>() ||
-          probe->hasAttr<clang::CUDAGlobalAttr>())
-        return true;
-    return false;
-  }();
-  if (!deviceOwner) return false;
+  const auto *owner = executionOwner(call, context);
+  if (!hasDeviceExecution(owner)) return false;
+  if (isPrintf) {
+    const auto *function = call->getDirectCallee();
+    if (!function || function->hasBody() || (!function->getBuiltinID() &&
+        !hasSystemFunctionDeclarationProvenance(call, "printf", source, trustedSystemFileIds)))
+      return false;
+    const auto at = reference->getLocation();
+    if (!at.isFileID() || !source.isWrittenInMainFile(at)) return false;
+    const auto end = clang::Lexer::getLocForEndOfToken(at, 0, source, context.getLangOpts());
+    if (!end.isFileID() || !insertSemanticReplacement(
+        ct::Replacement(source, at, source.getFileOffset(end) - source.getFileOffset(at),
+                        "::ascify::devicePrintf"),
+        clang::FullSourceLoc(at, source), at, end)) return false;
+    needsDevicePrintf = true;
+    return true;
+  }
   if (isMemcpy && call->getNumArgs() < 4) return false;
   if (!isMemcpy && !isPrintf && call->getNumArgs() != 0 && !isString)
     return false;
@@ -10830,9 +10939,7 @@ bool AscifyAction::rewriteDeviceCdpRuntimeCall(
         source, options).str();
   };
   std::string replacement;
-  if (isPrintf) {
-    replacement = "(::ascify::cdp::devicePrintfStub())";
-  } else if (isMemcpy) {
+  if (isMemcpy) {
     replacement = "::ascify::cdp::enqueueMemcpy((void *)(" +
         text(call->getArg(0)) + "), (const void *)(" + text(call->getArg(1)) +
         "), (unsigned long long)(" + text(call->getArg(2)) + "), nullptr)";
@@ -10869,23 +10976,14 @@ bool AscifyAction::rewriteCudaLaunchCooperativeKernel(
     return false;
   auto &context = *Result.Context;
   auto &source = *Result.SourceManager;
-  const auto *owner = enclosingNonLambdaFunction(call, context);
-  if (owner != nullptr && owner->hasAttr<clang::CUDAHostAttr>())
-    return false;
-  if (owner != nullptr && !owner->hasAttr<clang::CUDADeviceAttr>() &&
-      !owner->hasAttr<clang::CUDAGlobalAttr>()) {
-    const auto *pattern = owner->getTemplateInstantiationPattern();
-    bool devicePattern = false;
-    for (const auto *probe = pattern; probe != nullptr;
-         probe = probe->getTemplateInstantiationPattern())
-      if (probe->hasAttr<clang::CUDADeviceAttr>() ||
-          probe->hasAttr<clang::CUDAGlobalAttr>()) { devicePattern = true; break; }
-    if (!devicePattern && pattern == nullptr) return false;
-    if (!devicePattern) return false;
-  }
+  const auto *owner = executionOwner(call, context);
+  if (!owner || hasDeviceExecution(owner)) return false;
   const auto *callee = call->getDirectCallee();
   if (callee == nullptr || call->getNumArgs() != 6) return false;
-  if (callee->getNameAsString() != "cudaLaunchCooperativeKernel") return false;
+  if (callee->getNameAsString() != "cudaLaunchCooperativeKernel" ||
+      (!isConfiguredCudaHeader(source.getFilename(callee->getLocation()), "cuda_runtime_api.h", source) &&
+       !isConfiguredCudaHeader(source.getFilename(callee->getLocation()), "cuda_runtime.h", source)))
+    return false;
   // Operand 0: (void*)kernel or (void*)&kernel, an unqualified main-file
   // __global__ function of this TU.
   const auto *kernelArg = call->getArg(0)->IgnoreParenImpCasts();
@@ -10910,8 +11008,9 @@ bool AscifyAction::rewriteCudaLaunchCooperativeKernel(
   const auto *argsInit = argsVar && argsVar->getInit() != nullptr
       ? llvm::dyn_cast<clang::InitListExpr>(argsVar->getInit()->IgnoreImplicit())
       : nullptr;
-  if (argsVar == nullptr || !argsVar->isLocalVarDecl() || argsRef->hasQualifier() ||
-      argsVar->hasAttr<clang::CUDADeviceAttr>() || argsInit == nullptr ||
+  const auto *array = argsVar ? context.getAsConstantArrayType(argsVar->getType()) : nullptr;
+  if (!array || !array->getElementType()->isVoidPointerType() || !argsVar->hasLocalStorage() ||
+      argsRef->hasQualifier() || argsVar->hasAttr<clang::CUDADeviceAttr>() || !argsInit ||
       argsInit->getNumInits() != kernel->parameters().size())
     return false;
   std::vector<const clang::VarDecl *> passed;
@@ -10940,12 +11039,11 @@ bool AscifyAction::rewriteCudaLaunchCooperativeKernel(
       // T* -> const T*; the kernel value copy keeps the pointer value.
       const auto expectedPointee = expected->getPointeeType();
       const auto observedPointee = varType->getPointeeType();
-      const bool same = context.hasSameUnqualifiedType(expectedPointee, observedPointee);
-      const bool constWidening = same && expectedPointee.isConstQualified() &&
-          !observedPointee.hasQualifiers();
-      if (!same && !constWidening) return false;
-    } else if (!(expected->isBuiltinType() && expected->isArithmeticType() &&
-                 varType->isBuiltinType() && varType->isArithmeticType())) {
+      if (!context.hasSameUnqualifiedType(expectedPointee, observedPointee) ||
+          !expectedPointee.isAtLeastAsQualifiedAs(observedPointee, context)) return false;
+    } else if (!context.hasSameUnqualifiedType(expected, varType) &&
+               !(expected->isIntegerType() && varType->isIntegerType() &&
+                 context.getTypeSize(expected) == context.getTypeSize(varType))) {
       return false;
     }
   }
@@ -10983,15 +11081,12 @@ bool AscifyAction::rewriteCudaLaunchCooperativeKernel(
       ">>>(";
   for (unsigned index = 0; index < passed.size(); ++index) {
     if (index != 0) invocation += ", ";
-    invocation += passed[index]->getNameAsString();
+    invocation += "*static_cast<" + passed[index]->getType().getAsString() +
+        " *>(" + argsVar->getNameAsString() + "[" + std::to_string(index) + "])";
   }
   invocation += ")";
-  if (macroArgument) {
-    // The wrapper takes a value: keep that contract with a statement
-    // expression that performs the direct launch and yields the launch
-    // error, so checkCudaErrors(launch) keeps its run-and-check semantics.
-    invocation = "({ " + invocation + "; ::ascify::cudaGetLastError(); })";
-  }
+  // CUDA returns the immediate launch status, including in host expressions.
+  invocation = "({ " + invocation + "; ::ascify::cudaGetLastError(); })";
   const auto offset = source.getFileOffset(begin);
   if (!rewrittenGlobalAtomicOffsets.insert(offset).second) return true;
   const auto length = source.getFileOffset(end) - offset;
@@ -11619,7 +11714,11 @@ std::unique_ptr<clang::ASTConsumer> AscifyAction::CreateASTConsumer(clang::Compi
   davC310TargetRecipe.reset();
   graphGlueKernels.clear();
   graphKernelHandleOffsets.clear();
+  graphKernelReferences.clear();
+  provedSmSelectorOffsets.clear();
   graphGlueText.clear();
+  needsDevicePrintf = false;
+  cdpUsed = false;
   needsGraphTextureTypesHeader = false;
   if (!NoLowerDeviceDoubleParams) {
     Finder->addMatcher(
@@ -12697,9 +12796,13 @@ bool AscifyAction::auditCudaRuntimeApiSurface(bool includeRecords) {
   // physical SDK literal is pinned. A retained replacement list depending
   // only on it stays subject to the ordinary dependency audit instead of
   // inheriting the removed-SDK taint transitively.
-  if (cudaRuntimeApiSdkVersionMacroConflict.empty() &&
-      cudaRuntimeApiSdkVersionMacroValues.count("CUDART_VERSION") != 0)
-    unprovedRetainedMacros.erase("CUDART_VERSION");
+  // Retained preprocessing and the authenticated frontend profile can
+  // publish a build-time equality check for the SDK's observed literal.
+  // A standalone default-preprocessor projection has no version contract.
+  const bool versionContract = (compiler.getPreprocessorOpts().RetainExcludedConditionalBlocks ||
+      frontendCompatibility.enabled()) && cudaRuntimeApiSdkVersionMacroConflict.empty() &&
+      cudaRuntimeApiSdkVersionMacroValues.count("CUDART_VERSION") != 0;
+  if (versionContract) unprovedRetainedMacros.erase("CUDART_VERSION");
   bool changed = true;
   while (changed) {
     changed = false;
@@ -12720,9 +12823,9 @@ bool AscifyAction::auditCudaRuntimeApiSurface(bool includeRecords) {
   // that one physical SDK literal; a caller redefinition only matters when
   // evaluated, and that evaluation is pinned or rejected on the spot.
   const auto pinnedSdkVersionMacro = [&](llvm::StringRef name) {
-    return name == "CUDART_VERSION" &&
-        cudaRuntimeApiSdkVersionMacroConflict.empty() &&
-        cudaRuntimeApiSdkVersionMacroValues.count(name.str()) != 0;
+    if (!versionContract || name != "CUDART_VERSION") return false;
+    requiredTargetRuntimeVersion = cudaRuntimeApiSdkVersionMacroValues.at("CUDART_VERSION");
+    return true;
   };
   for (const auto &name : cudaRuntimeApiExternalMacroUses) {
     if (isSdkMacro(name) && !admittedCodeMacro(name) &&
@@ -14073,7 +14176,8 @@ bool AscifyAction::auditCudaRuntimeApiRecords(bool textureOnly) {
       // host-side descriptors of the graph emulation in the compat header;
       // they carry no kernel-observed layout.
       if (const auto *graphRecord = type->getAsTagDecl()) {
-        const llvm::StringRef graphName = graphRecord->getNameAsString();
+        const std::string nameStorage = graphRecord->getNameAsString();
+        const llvm::StringRef graphName(nameStorage);
         if (graphName.starts_with("cudaKernelNode") ||
             graphName.starts_with("cudaMemsetNode") ||
             graphName.starts_with("cudaMemsetParams") ||
@@ -16720,6 +16824,11 @@ void AscifyAction::EndSourceFileAction() {
     return;
   }
   std::string includes;
+  if (!requiredTargetRuntimeVersion.empty()) {
+    includes += "#if !defined(CUDART_VERSION) || CUDART_VERSION != " + requiredTargetRuntimeVersion +
+        "\n#error \"target CUDART_VERSION must equal the observed SDK version " +
+        requiredTargetRuntimeVersion + "\"\n#endif\n";
+  }
   if (needsCudaCompatHeader && !hasCudaCompatHeader)
     includes += "#include <ascify/ascify_cuda_compat.hpp>\n";
   if (needsCudaVec3LayoutHeader)
@@ -16737,8 +16846,11 @@ void AscifyAction::EndSourceFileAction() {
   if (dynamicWarpGroups.used())
     includes += "#include <ascify/cooperative_groups_compat.hpp>\n"
                 "#include <ascify/dynamic_warp_groups_compat.hpp>\n";
-  if (cdpUsed && !cdpKernelIds_.empty()) {
+  if (needsDevicePrintf)
+    includes += "#include <ascify/device_printf.hpp>\n";
+  if (cdpUsed)
     includes += "#include <ascify/cdp_compat.hpp>\n";
+  if (!cdpKernelIds_.empty()) {
     clang::PrintingPolicy policy(getCompilerInstance().getLangOpts());
     std::vector<std::pair<unsigned, const clang::FunctionDecl *>> ordered;
     ordered.reserve(cdpKernelIds_.size());
@@ -18167,6 +18279,50 @@ void AscifyAction::ExecuteAction() {
     }
     return true;
   };
+  const bool rowwiseOccupancy = TargetPolicy == "dav-c310-vec" &&
+      TargetRecipe == "dav-3510-rowwise-simd-v1" && !cudaAttributeControlModified &&
+      !deviceTemplateAttributeMacroConflict;
+  const ascify::RecipeOccupancyContext recipeOccupancy{
+      [&](const clang::NamedDecl *decl) {
+        const auto *primary = llvm::dyn_cast<clang::FunctionTemplateDecl>(decl);
+        const auto *fn = primary ? primary->getTemplatedDecl() :
+            llvm::dyn_cast<clang::FunctionDecl>(decl);
+        if (!fn || fn->getQualifiedNameAsString() != "cudaOccupancyMaxActiveBlocksPerMultiprocessor")
+          return false;
+        for (const auto *redecl : fn->redecls()) {
+          const auto loc = SM.getSpellingLoc(redecl->getLocation());
+          if (!loc.isFileID()) return false;
+          const auto name = SM.getFilename(loc);
+          const auto leaf = llvm::sys::path::filename(name);
+          if (leaf != "cuda_runtime_api.h" && leaf != "cuda_runtime.h" &&
+              leaf != "cuda_device_runtime_api.h") return false;
+          llvm::SmallString<256> path(CudaPath.getValue());
+          llvm::sys::path::append(path, "include", leaf);
+          const auto *entry = SM.getFileEntryForID(SM.getFileID(loc));
+          if (!entry || !physicalSourceFileMatches(path, *entry, SM)) return false;
+        }
+        return true;
+      },
+      [&](clang::SourceLocation name) {
+        if (name.isFileID()) return name;
+        const auto expansion = SM.getImmediateExpansionRange(name).getBegin();
+        const auto spelling = SM.getImmediateSpellingLoc(name);
+        if (!SM.isMacroBodyExpansion(name) || !spelling.isFileID() || !expansion.isFileID() ||
+            !SM.isWrittenInMainFile(expansion) || !SM.isWrittenInMainFile(spelling))
+          return clang::SourceLocation();
+        const auto macro = clang::Lexer::getImmediateMacroName(name, SM, PP.getLangOpts());
+        const auto *info = PP.getMacroDefinitionAtLoc(PP.getIdentifierInfo(macro), expansion).getMacroInfo();
+        if (!info || !info->isFunctionLike() || !SM.isWrittenInMainFile(info->getDefinitionLoc()))
+          return clang::SourceLocation();
+        bool found = false;
+        for (const auto &token : info->tokens()) {
+          if (token.is(clang::tok::hash) || token.is(clang::tok::hashhash)) return clang::SourceLocation();
+          if (token.getLocation() == spelling && token.getIdentifierInfo() &&
+              token.getIdentifierInfo()->getName() == "cudaOccupancyMaxActiveBlocksPerMultiprocessor")
+            found = true;
+        }
+        return found ? spelling : clang::SourceLocation();
+      }};
   if (!ascify::ProveOccupancyKernelThreadBounds(getCompilerInstance().getASTContext(),
           [&](clang::SourceLocation location) { return ownedNttpVoidCallLocation(location); },
           [&](llvm::StringRef name, clang::SourceLocation location) {
@@ -18219,6 +18375,7 @@ void AscifyAction::ExecuteAction() {
           // Retained-excluded-block preprocessing is admitted: occupancy
           // queries are main-file host calls whose proofs and rewrites are
           // preprocessing-mode independent (same relaxation as scalar64).
+          rowwiseOccupancy ? &recipeOccupancy : nullptr,
           TargetPolicy == "dav-c310-vec" && TargetRecipe == "none" &&
               !cudaAttributeControlModified && !deviceTemplateAttributeMacroConflict,
           kernelThreadBoundPlan, kernelBoundLocation, kernelBoundError)) {
@@ -18227,6 +18384,20 @@ void AscifyAction::ExecuteAction() {
     getCompilerInstance().getDiagnostics().Report(kernelBoundLocation, diagnostic) << kernelBoundError;
     cudaRuntimeApiBoundaryFailed = true;
     return;
+  }
+  for (const auto &range : kernelThreadBoundPlan.forwardedKernelRanges) {
+    const auto start = SM.getLocForStartOfFile(SM.getMainFileID());
+    const auto begin = start.getLocWithOffset(range.first);
+    const auto end = start.getLocWithOffset(range.second.end);
+    const auto binder = "::ascify::bindOccupancyKernel<" + std::to_string(range.second.bound) + ">(";
+    if (!insertReplacement(ct::Replacement(SM, begin, 0, binder),
+                           clang::FullSourceLoc(begin, SM)) ||
+        !insertReplacement(ct::Replacement(SM, end, 0, ")"), clang::FullSourceLoc(end, SM))) {
+      const auto id = getCompilerInstance().getDiagnostics().getCustomDiagID(
+          clang::DiagnosticsEngine::Error, "forwarded occupancy kernel range overlaps another rewrite");
+      getCompilerInstance().getDiagnostics().Report(begin, id);
+      return;
+    }
   }
   if (kernelThreadBoundPlan.used()) needsCudaCompatHeader = true;
   std::vector<clang::SourceLocation> dynamicAbiTailInsertions;
@@ -18282,6 +18453,8 @@ void AscifyAction::ExecuteAction() {
             const auto* reference=llvm::dyn_cast<clang::DeclRefExpr>(operand);
             const auto* kernel=reference?llvm::dyn_cast<clang::FunctionDecl>(reference->getDecl()):nullptr;
             return kernel&&kernelThreadBoundPlan.kernels.count(kernel->getCanonicalDecl());
+          }, [&](const clang::DeclRefExpr *ref) {
+            return graphKernelReferences.count(ref) != 0;
           },dynamicAbiTailInsertions,dynamicAbiTailLocation,dynamicAbiTailError)) {
     const auto diagnostic=getCompilerInstance().getDiagnostics().getCustomDiagID(
         clang::DiagnosticsEngine::Error,"dynamic kernel ABI boundary: %0");
@@ -18926,10 +19099,57 @@ void AscifyAction::AddSkippedSourceRange(clang::SourceRange Range,
     rowwiseSimdRawConflictingDeclaration = conflict.declaration;
 }
 
+void AscifyAction::registerDriverKernel(const clang::FunctionDecl *fn) {
+  if (!fn->hasAttr<clang::CUDAGlobalAttr>() || !fn->isThisDeclarationADefinition() ||
+      (localHeaderContext && localHeaderContext->depth)) return;
+  auto &compiler = getCompilerInstance();
+  auto &source = compiler.getSourceManager();
+  const auto refuse = [&] {
+    const auto id = compiler.getDiagnostics().getCustomDiagID(clang::DiagnosticsEngine::Error,
+        "driver module requires a literal exported C-linkage kernel with scalar or object-pointer parameters");
+    compiler.getDiagnostics().Report(fn->getLocation(), id);
+  };
+  if (!fn->isExternC() || !fn->hasExternalFormalLinkage() || !fn->getIdentifier() ||
+      !fn->getDeclContext()->getRedeclContext()->isTranslationUnit() ||
+      fn->getTemplatedKind() != clang::FunctionDecl::TK_NonTemplate || fn->isVariadic() ||
+      !fn->getLocation().isFileID() || !fn->getBody()->getEndLoc().isFileID()) return refuse();
+  const auto after = clang::Lexer::getLocForEndOfToken(fn->getBody()->getEndLoc(), 0,
+                                                        source, compiler.getLangOpts());
+  if (!after.isFileID() || !source.isWrittenInMainFile(after)) return refuse();
+  const auto name = fn->getNameAsString();
+  std::string code;
+  llvm::raw_string_ostream out(code);
+  out << "\nnamespace {\nstatic void ascify_driver_launch_" << name
+      << "(unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz,"
+         " unsigned shm, aclrtStream stream, void **args) {\n";
+  for (const auto *param : fn->parameters()) {
+    const auto type = param->getType().getCanonicalType().getUnqualifiedType();
+    if (!(type->isArithmeticType() || (type->isPointerType() &&
+          type->getPointeeType()->isObjectType()))) return refuse();
+    // Driver argument slots hold object representations. In particular a
+    // CUdeviceptr slot is an integer object even for a pointer parameter.
+    const auto index = param->getFunctionScopeIndex();
+    out << "  " << type.getAsString() << " arg" << index << ";\n"
+        << "  __builtin_memcpy(&arg" << index << ", args[" << index << "], sizeof(arg"
+        << index << "));\n";
+  }
+  out << "  " << name << "<<<dim3(gx,gy,gz),dim3(bx,by,bz),shm,stream>>>(";
+  for (unsigned i = 0; i < fn->getNumParams(); ++i) out << (i ? ", " : "") << "arg" << i;
+  out << ");\n}\nstatic const ::ascify::drv::KernelEntry ascify_driver_entry_" << name
+      << " = {\"" << name << "\", \"__device_stub__" << name << "\", ascify_driver_launch_"
+      << name << "};\nstatic const bool ascify_driver_registered_" << name
+      << " = ::ascify::drv::registerKernel(&ascify_driver_entry_" << name << ");\n}\n";
+  out.flush();
+  if (!insertReplacement(ct::Replacement(source, after, 0, code),
+                         clang::FullSourceLoc(after, source))) return refuse();
+  needsCudaCompatHeader = true;
+}
+
 void AscifyAction::run(const mat::MatchFinder::MatchResult &Result) {
   if (davC310TargetRecipe.collect(Result))
     return;
-  if (Result.Nodes.getNodeAs<clang::FunctionDecl>(sCudaAttributeGuard) != nullptr) {
+  if (const auto *fn = Result.Nodes.getNodeAs<clang::FunctionDecl>(sCudaAttributeGuard)) {
+    if (DriverModule) registerDriverKernel(fn);
     proveCudaAttributeGuard(Result);
     return;
   }

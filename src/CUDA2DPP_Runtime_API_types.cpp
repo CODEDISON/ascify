@@ -54,7 +54,7 @@ const std::map<llvm::StringRef, dppCounter> CUDA_RUNTIME_TYPE_NAME_MAP = [] {
   m["cudaDevAttrMultiProcessorCount"]                 = {"ACL_DEV_ATTR_VECTOR_CORE_NUM",               CONV_TYPE, API_RUNTIME, SEC::DEVICE_MGMT};
   m["cudaDevAttrMaxThreadsPerMultiProcessor"]         = {"ascify::cudaDevAttrMaxThreadsPerVectorCore", CONV_TYPE, API_RUNTIME, SEC::DEVICE_MGMT};
   m["cudaDevAttrMaxSharedMemoryPerBlock"]             = {"ascify::cudaDevAttrLocalMemoryPerVectorCore", CONV_TYPE, API_RUNTIME, SEC::DEVICE_MGMT};
-  m["cudaDeviceAttr"]                                    = {"aclrtDevAttr",                                        CONV_TYPE, API_RUNTIME, SEC::DEVICE_MGMT};
+  m["cudaDeviceAttr"]                                    = {"ascify::cudaDeviceAttr",                                        CONV_TYPE, API_RUNTIME, SEC::DEVICE_MGMT};
   m["cudaDevAttrMaxThreadsPerBlock"]                  = {"ascify::cudaDevAttrMaxThreadsPerBlock", CONV_TYPE, API_RUNTIME, SEC::DEVICE_MGMT};
   m["cudaDevAttrWarpSize"]                            = {"ascify::cudaDevAttrWarpSize", CONV_TYPE, API_RUNTIME, SEC::DEVICE_MGMT};
   m["cudaMemAccessDesc"]         = {"ascify::cudaMemAccessDesc", CONV_TYPE, API_RUNTIME, SEC::MEMORY};
@@ -109,8 +109,6 @@ const std::map<llvm::StringRef, dppCounter> CUDA_RUNTIME_TYPE_NAME_MAP = [] {
   m["cudaMemPoolAttrReleaseThreshold"]                 = {"ascify::cudaMemPoolAttrReleaseThreshold", CONV_TYPE, API_RUNTIME, SEC::MEMORY};
   m["cudaDevAttrMemoryPoolsSupported"]                 = {"ascify::cudaDevAttrMemoryPoolsSupported", CONV_TYPE, API_RUNTIME, SEC::MEMORY};
   m["cudaStreamNonBlocking"]                           = {"ascify::cudaStreamNonBlocking", CONV_TYPE, API_RUNTIME, SEC::STREAM};
-  m["cudaDevAttrComputeCapabilityMajor"]             = {"ascify::cudaDevAttrComputeCapabilityMajor", CONV_TYPE, API_RUNTIME, SEC::DEVICE_MGMT};
-  m["cudaDevAttrComputeCapabilityMinor"]             = {"ascify::cudaDevAttrComputeCapabilityMinor", CONV_TYPE, API_RUNTIME, SEC::DEVICE_MGMT};
   // Reviewed-capability selectors answered by the compat layer (see
   // cudaDeviceGetAttribute): no aclrt enum member exists for either.
   m["cudaDevAttrGpuOverlap"]                          = {"ascify::cudaDevAttrGpuOverlap", CONV_TYPE, API_RUNTIME, SEC::DEVICE_MGMT};

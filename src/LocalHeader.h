@@ -277,6 +277,7 @@ struct LocalHeaderRewriteContext {
   bool deferredInheritedHelperDiscovery = false;
   bool requireHelperTransaction = false;
   bool helperTransactionCommitted = false;
+  bool leadingPragmaOnce = false;
   // Filled only after the independently rebuilt AST fact produced its exact edit.
   LocalKernelThreadBoundPolicies appliedKernelThreadBoundPolicies;
 

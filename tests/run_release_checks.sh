@@ -145,6 +145,9 @@ cleanup() {
 }
 trap cleanup 0 1 2 15
 
+run_check "typed CUDA launch and kernel identity witnesses" \
+  "$python" -B "$rewrite_dir/check_launch_witnesses.py"
+
 run_check "unsupported VFS overlay configuration refusal" \
   "$python" -B "$rewrite_dir/check_vfs_overlay_refusal.py" \
     --binary "$ASCIFY_BINARY" \

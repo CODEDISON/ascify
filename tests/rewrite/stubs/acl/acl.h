@@ -44,7 +44,8 @@ enum aclrtMemcpyKind {
   ACL_MEMCPY_HOST_TO_HOST,
   ACL_MEMCPY_HOST_TO_DEVICE,
   ACL_MEMCPY_DEVICE_TO_HOST,
-  ACL_MEMCPY_DEVICE_TO_DEVICE
+  ACL_MEMCPY_DEVICE_TO_DEVICE,
+  ACL_MEMCPY_DEFAULT
 };
 
 enum aclrtMemMallocPolicy {
@@ -96,6 +97,7 @@ typedef void* aclrtContext;
 inline aclError aclrtCreateContext(aclrtContext*, int32_t) {
   return ACL_ERROR_FEATURE_UNSUPPORTED;
 }
+inline aclError aclrtDestroyContext(aclrtContext) { return ACL_SUCCESS; }
 inline aclError aclrtSetCurrentContext(aclrtContext) { return ACL_SUCCESS; }
 extern int ascify_test_binary_load_calls;
 extern int ascify_test_binary_get_function_calls;

@@ -2,6 +2,7 @@
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Attr.h"
 #include "clang/AST/DeclCXX.h"
+#include "clang/AST/DeclTemplate.h"
 #include "clang/AST/ExprCXX.h"
 #include "clang/AST/RecursiveASTVisitor.h"
 #include "clang/Basic/SourceManager.h"
@@ -23,6 +24,29 @@ bool occupancyName(llvm::StringRef name) {
   return name == "cudaOccupancyMaxActiveBlocksPerMultiprocessor" ||
          name == "cudaOccupancyMaxPotentialBlockSize";
 }
+// Only a positive, physical one-argument SDK annotation whose AST value
+// agrees with its source can supply a bound shared by every specialization.
+const char *literalLaunchBound(const CUDALaunchBoundsAttr &bound, ASTContext &context,
+                               unsigned &maximum) {
+  auto &source = context.getSourceManager();
+  if (bound.getMinBlocks() || bound.getMaxBlocks())
+    return "multi-argument kernel bound is outside the proof";
+  bool invalid = false;
+  auto spelling = Lexer::getSourceText(source.getExpansionRange(bound.getRange()),
+                                      source, context.getLangOpts(), &invalid).trim();
+  if (invalid || !spelling.consume_front("__launch_bounds__"))
+    return "unproved launch-bound spelling";
+  spelling = spelling.trim();
+  if (!spelling.consume_front("(") || !spelling.consume_back(")"))
+    return "unproved launch-bound delimiter";
+  spelling = spelling.trim();
+  Expr::EvalResult value;
+  if (spelling.getAsInteger(10, maximum) || maximum < 1 || maximum > 2048 ||
+      !bound.getMaxThreads()->EvaluateAsInt(value, context) ||
+      value.Val.getInt().isNegative() || value.Val.getInt().getLimitedValue() != maximum)
+    return "kernel bound is not the same positive literal";
+  return nullptr;
+}
 struct Tokens {
   ASTContext &context;
   SourceManager &source;
@@ -39,7 +63,8 @@ struct Tokens {
     Lexer lexer(source.getLocForStartOfFile(source.getFileID(begin)), context.getLangOpts(),
                 bytes.begin(), bytes.begin(), bytes.end());
     const unsigned first = source.getFileOffset(begin);
-    bool directiveLine = false, hasPrevious = false;
+    bool directiveLine = false, directiveName = false, hasPrevious = false;
+    unsigned conditionalDepth = 0;
     tok::TokenKind previous = tok::unknown;
     Token token;
     while (true) {
@@ -49,10 +74,19 @@ struct Tokens {
         // A linkage-specification literal ("C"/"C++") directly precedes an
         // extern-linkage kernel signature; it is part of the declaration,
         // not a previous statement.
-        return !hasPrevious || previous == tok::semi ||
-            previous == tok::r_brace || previous == tok::string_literal;
-      if (token.isAtStartOfLine()) directiveLine = false;
-      if (token.is(tok::hash) && token.isAtStartOfLine()) directiveLine = true;
+        return conditionalDepth == 0 && (!hasPrevious || previous == tok::semi ||
+            previous == tok::r_brace || previous == tok::string_literal);
+      if (token.isAtStartOfLine()) {
+        directiveLine = token.is(tok::hash);
+        directiveName = directiveLine;
+      } else if (directiveName) {
+        directiveName = false;
+        if (token.is(tok::raw_identifier)) {
+          const auto name = token.getRawIdentifier();
+          if (name == "if" || name == "ifdef" || name == "ifndef") ++conditionalDepth;
+          if (name == "endif" && conditionalDepth) --conditionalDepth;
+        }
+      }
       if (!directiveLine) { previous = token.getKind(); hasPrevious = true; }
     }
   }
@@ -169,6 +203,145 @@ class OccupancyProof {
     if (error.empty()) { bad = loc; error = message; }
     return false;
   }
+  // A fully named function-template specialization in a dependent expression
+  // must already have one visible primary. ADL, overload selection and an
+  // arbitrary function-valued expression cannot supply its identity.
+  static const FunctionTemplateDecl *uniqueTemplate(const Expr *expr) {
+    expr = expr->IgnoreParenImpCasts();
+    if (const auto *lookup = dyn_cast<UnresolvedLookupExpr>(expr)) {
+      if (lookup->getNumDecls() == 1)
+        return dyn_cast<FunctionTemplateDecl>(*lookup->decls_begin());
+    } else if (const auto *ref = dyn_cast<DeclRefExpr>(expr)) {
+      if (const auto *fn = dyn_cast<FunctionDecl>(ref->getDecl())) return fn->getPrimaryTemplate();
+    }
+    return nullptr;
+  }
+
+  bool recipeKernel(const Expr *arg, unsigned &maximum) {
+    const auto *expr = arg->IgnoreParenImpCasts();
+    const auto *primary = uniqueTemplate(expr);
+    if (!primary) return fail(expr->getExprLoc(), "dependent kernel lookup has no unique primary");
+    const auto *lookup = dyn_cast<UnresolvedLookupExpr>(expr);
+    if (lookup && (!lookup->hasExplicitTemplateArgs() || lookup->requiresADL()))
+      return fail(expr->getExprLoc(), "kernel specialization requires explicit arguments without ADL");
+    const auto *fn = primary->getTemplatedDecl();
+    if (!fn || !fn->isThisDeclarationADefinition() || fn->getPreviousDecl() || fn->getMostRecentDecl() != fn || fn->isVariadic() ||
+        !fn->getReturnType()->isVoidType() || isa<CXXMethodDecl>(fn) ||
+        !owned(fn->getLocation()) || !source.isWrittenInMainFile(fn->getLocation()))
+      return fail(fn ? fn->getLocation() : expr->getExprLoc(), "template kernel lacks a unique owned definition");
+    for (const auto *specialization : primary->specializations())
+      if (specialization->getTemplateSpecializationKind() == TSK_ExplicitSpecialization)
+        return fail(specialization->getLocation(), "explicit specialization may override the primary kernel bound");
+    const auto *global = fn->getAttr<CUDAGlobalAttr>();
+    if (!global || global->isImplicit()) return fail(fn->getLocation(), "template kernel lacks explicit CUDA global attribute");
+    for (const auto *attr : fn->attrs())
+      if (!attr->isImplicit() && !isa<CUDAGlobalAttr, CUDALaunchBoundsAttr>(attr))
+        return fail(attr->getLocation(), "unproved template kernel attribute");
+    const auto loc = source.getExpansionLoc(global->getLocation());
+    Token token;
+    if (!owned(loc) || !source.isWrittenInMainFile(loc) ||
+        Lexer::getRawToken(loc, token, source, context.getLangOpts(), true) ||
+        !token.is(tok::raw_identifier) || token.getRawIdentifier() != "__global__")
+      return fail(loc, "template kernel qualifier is not the owned literal global token");
+    if (!qualifier("__global__", loc)) return fail(loc, "template kernel global macro provider is unproved");
+    maximum = 1024;
+    SourceLocation policy = loc;
+    if (const auto *bound = fn->getAttr<CUDALaunchBoundsAttr>()) {
+      const auto spelling = source.getExpansionLoc(bound->getLocation());
+      if (!owned(spelling) || source.getFileID(spelling) != source.getFileID(loc) ||
+          !qualifier("__launch_bounds__", spelling))
+        return fail(spelling, "template kernel launch bound macro provider is unproved");
+      if (const char *reason = literalLaunchBound(*bound, context, maximum))
+        return fail(spelling, reason);
+      policy = {};
+    } else if (!qualifier("__launch_bounds__", loc)) {
+      return fail(loc, "template kernel policy requires a trusted launch bound provider");
+    }
+    PureSimtKernelThreadBound fact{fn->getCanonicalDecl(), maximum, policy};
+    if (!stagePolicy(fact)) return false;
+    staged.kernels[fact.kernel] = fact;
+    if (policy.isValid()) staged.policyQualifiers[source.getFileOffset(policy)] = maximum;
+    return true;
+  }
+
+  bool proveRecipe(const RecipeOccupancyContext &recipe) {
+    struct Forwarder {
+      const ParmVarDecl *parameter;
+      const Expr *use;
+      bool observed = false;
+    };
+    std::map<const FunctionTemplateDecl *, Forwarder> forwarders;
+    for (const auto &entry : inventory.calls) {
+      const auto *call = entry.call;
+      const auto *expr = call->getCallee()->IgnoreParenImpCasts();
+      const auto *lookup = dyn_cast<UnresolvedLookupExpr>(expr);
+      if (!lookup || lookup->getName().getAsString() != "cudaOccupancyMaxActiveBlocksPerMultiprocessor")
+        continue;
+      const bool inRoot = source.isWrittenInMainFile(source.getExpansionLoc(lookup->getNameLoc()));
+      const auto *fn = entry.owner;
+      if (!fn || !fn->getDescribedFunctionTemplate() || fn->hasAttr<CUDADeviceAttr>() ||
+          fn->hasAttr<CUDAGlobalAttr>() || call->getNumArgs() != 4 || lookup->getNumDecls() == 0 ||
+          !std::all_of(lookup->decls_begin(), lookup->decls_end(), recipe.sdkApi)) {
+        if (inRoot) return fail(lookup->getNameLoc(), "unproved SDK occupancy overload set in recipe");
+        continue;
+      }
+      const auto *arg = call->getArg(1)->IgnoreParenImpCasts();
+      const auto *ref = dyn_cast<DeclRefExpr>(arg);
+      const auto *param = ref ? dyn_cast<ParmVarDecl>(ref->getDecl()) : nullptr;
+      const bool forwarded = param && param->getDeclContext() == fn &&
+          param->getType()->getAs<TemplateTypeParmType>() && !param->hasDefaultArg();
+      if (forwarded)
+        forwarders.emplace(fn->getDescribedFunctionTemplate()->getCanonicalDecl(),
+                           Forwarder{param, ref});
+      if (!inRoot) continue;
+      const auto loc = recipe.physicalCallee(lookup->getNameLoc());
+      if (!owned(loc) || !source.isWrittenInMainFile(loc))
+        return fail(lookup->getNameLoc(), "unproved recipe occupancy macro spelling");
+      unsigned bound = 0;
+      if (!forwarded && !recipeKernel(arg, bound))
+        return fail(arg->getExprLoc(), "recipe occupancy operand is not a proved kernel specialization");
+      const std::string spelling = forwarded ? "::ascify::cudaOccupancyForBoundKernel" :
+          "::ascify::cudaOccupancyMaxActiveBlocksPerMultiprocessorMaxThreads<" +
+              std::to_string(bound) + ">";
+      auto inserted = staged.occupancyCallees.emplace(source.getFileOffset(loc), spelling);
+      if (!inserted.second && inserted.first->second != spelling)
+        return fail(loc, "inconsistent bounds across expansions of one recipe query");
+      apiCallees.insert(expr);
+    }
+    for (const auto &entry : inventory.calls) {
+      const auto *call = entry.call;
+      if (!owned(source.getExpansionLoc(call->getExprLoc()))) continue;
+      const auto *helper = uniqueTemplate(call->getCallee());
+      auto it = helper ? forwarders.find(helper->getCanonicalDecl()) : forwarders.end();
+      if (it == forwarders.end()) continue;
+      auto &witness = it->second;
+      const unsigned index = witness.parameter->getFunctionScopeIndex();
+      unsigned bound = 0;
+      if (index >= call->getNumArgs() || !recipeKernel(call->getArg(index), bound))
+        return fail(call->getExprLoc(), "unproved forwarded recipe kernel specialization");
+      const auto *actual = call->getArg(index)->IgnoreParenImpCasts();
+      const auto first = actual->getBeginLoc();
+      const auto last = actual->getEndLoc();
+      if (!first.isFileID() || !last.isFileID() || !owned(first) || !owned(last) ||
+          !source.isWrittenInMainFile(first) || !source.isWrittenInMainFile(last))
+        return fail(first, "forwarded kernel has no literal root operand");
+      const auto end = Lexer::getLocForEndOfToken(last, 0, source, context.getLangOpts());
+      if (!end.isFileID()) return fail(last, "forwarded kernel operand end missing");
+      staged.forwardedKernelRanges[source.getFileOffset(first)] = {source.getFileOffset(end), bound};
+      witness.observed = true;
+    }
+    for (const auto &item : forwarders) {
+      const auto &witness = item.second;
+      if (!witness.observed && owned(witness.parameter->getLocation()))
+        return fail(witness.parameter->getLocation(), "forwarded occupancy helper has no proved callers");
+      if (!witness.observed) continue;
+      for (const auto *ref : inventory.references)
+        if (ref->getDecl() == witness.parameter && ref != witness.use)
+          return fail(ref->getLocation(), "forwarded occupancy parameter escapes its SDK query");
+    }
+    return true;
+  }
+
   bool literalCall(const CallExpr *call) {
     const auto *ref = llvm::dyn_cast<DeclRefExpr>(call->getCallee()->IgnoreParenImpCasts());
     if (!ref || ref->hasQualifier() || ref->hasExplicitTemplateArgs() ||
@@ -328,14 +501,16 @@ public:
         trustedApi(a), closedInvocation(i), closedHelperInputContext(h), stagePolicy(p),
         bad(b), error(e), staged(std::move(plan)),
         tokens{c, source, o, q, m} {}
-  bool prove(bool enabled, KernelThreadBoundPlan &plan) {
+  bool prove(bool enabled, const RecipeOccupancyContext *recipe, KernelThreadBoundPlan &plan) {
     inventory.TraverseDecl(context.getTranslationUnitDecl());
     if (!enabled && staged.used()) return fail({}, "kernel-bound query requires the pure-SIMT target policy");
+    if (recipe && !proveRecipe(*recipe)) return false;
     for (const auto *lookup : inventory.unresolved)
-      if (owned(physical(lookup->getNameLoc(), source)) && occupancyName(lookup->getName().getAsString()))
+      if (!apiCallees.count(lookup) && owned(physical(lookup->getNameLoc(), source)) && occupancyName(lookup->getName().getAsString()))
         return fail(lookup->getNameLoc(), "unresolved dependent occupancy query");
     for (const auto &entry : inventory.calls) {
       const auto *call = entry.call;
+      if (apiCallees.count(call->getCallee()->IgnoreParenImpCasts())) continue;
       const auto *callee = call->getDirectCallee();
       if (!callee || !callee->getIdentifier() || !occupancyName(callee->getName()))
         continue;
@@ -415,22 +590,8 @@ bool ProvePureSimtKernelThreadBound(ASTContext &context, const FunctionDecl *ker
   unsigned maximum = 1024;
   SourceLocation policy = global;
   if (const auto *attribute = kernel->getAttr<CUDALaunchBoundsAttr>()) {
-    if (attribute->getMinBlocks() || attribute->getMaxBlocks())
-      return reject("multi-argument kernel bound is outside the proof");
-    bool invalid = false;
-    auto spelling = Lexer::getSourceText(source.getExpansionRange(attribute->getRange()),
-                                        source, context.getLangOpts(), &invalid).trim();
-    if (invalid || !spelling.consume_front("__launch_bounds__"))
-      return reject("unproved launch-bound spelling");
-    spelling = spelling.trim();
-    if (!spelling.consume_front("(") || !spelling.consume_back(")"))
-      return reject("unproved launch-bound delimiter");
-    spelling = spelling.trim();
-    Expr::EvalResult value;
-    if (spelling.getAsInteger(10, maximum) || maximum < 1 || maximum > 2048 ||
-        !attribute->getMaxThreads()->EvaluateAsInt(value, context) ||
-        value.Val.getInt().isNegative() || value.Val.getInt().getLimitedValue() != maximum)
-      return reject("kernel bound is not the same positive literal");
+    if (const char *reason = literalLaunchBound(*attribute, context, maximum))
+      return reject(reason);
     policy = {};
   } else {
     // The target spelling introduced below must not inherit caller control.
@@ -449,9 +610,9 @@ bool ProveOccupancyKernelThreadBounds(ASTContext &context, const KernelBoundOwne
     const std::function<bool(const CallExpr *)> &closedMacroInvocation,
     const std::function<bool()> &closedHelperInputContext,
     const std::function<bool(const PureSimtKernelThreadBound &)> &stagePolicy,
-    bool enabled, KernelThreadBoundPlan &plan, SourceLocation &bad, std::string &error) {
+    const RecipeOccupancyContext *recipe, bool enabled, KernelThreadBoundPlan &plan, SourceLocation &bad, std::string &error) {
   return OccupancyProof(context, owned, qualifier, macroFree, trustedApi,
                         closedMacroInvocation, closedHelperInputContext, stagePolicy,
-                        plan, bad, error).prove(enabled, plan);
+                        plan, bad, error).prove(enabled, recipe, plan);
 }
 } // namespace ascify

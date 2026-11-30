@@ -137,6 +137,7 @@ private:
   ascify::FrontendCompatibilityConfig frontendCompatibility;
   std::set<unsigned> rewrittenFrontendHostMathOffsets;
   std::set<unsigned> preservedHostMathCalleeOffsets;
+  std::set<unsigned> provedSmSelectorOffsets;
   bool frontendHostMathBuiltinMacroDefined = false;
   std::set<unsigned> macroAlteredFrontendHostMathFileIds;
   std::set<unsigned> verifiedFrontendHostMathEntryFileIds;
@@ -399,6 +400,7 @@ private:
   // re-provide exactly that literal (e.g. -DCUDART_VERSION=<literal>).
   std::map<std::string, std::string> cudaRuntimeApiSdkVersionMacroValues;
   std::string cudaRuntimeApiSdkVersionMacroConflict;
+  std::string requiredTargetRuntimeVersion;
   struct RuntimeCgMacroObservation {
     std::string name;
     clang::FileID file;
@@ -436,6 +438,7 @@ private:
   // emitted typed <<<>>> thunk each) and the already-rewritten cast sites.
   std::set<std::string> graphGlueKernels;
   std::set<unsigned> graphKernelHandleOffsets;
+  std::set<const clang::DeclRefExpr *> graphKernelReferences;
   std::string graphGlueText;
   // Argument spans inside checkCudaErrors(...) that the cooperative-launch
   // rewrite turned into statement expressions; the closure's identifier
@@ -445,6 +448,7 @@ private:
   // CDP emulation: device-side <<<>>> launches are queued for host replay.
   std::map<const clang::FunctionDecl *, unsigned> cdpKernelIds_;
   bool cdpUsed = false;
+  bool needsDevicePrintf = false;
   std::set<const clang::FunctionDecl *> cdpAbiTailedKernels_;
   std::set<unsigned> rewrittenDeviceMemoryOffsets;
   std::set<unsigned> rewrittenIntegerIntrinsicArgumentOffsets;
@@ -566,6 +570,7 @@ public:
   void recordCudaAttributeGuard(clang::SourceLocation location,
                                 const clang::Token &name,
                                 const clang::MacroDefinition &definition);
+  void registerDriverKernel(const clang::FunctionDecl *function);
   void proveCudaAttributeGuard(const mat::MatchFinder::MatchResult &result);
   void finalizeCudaAttributeGuards();
   void specializeGridConstantParameters(const clang::FunctionDecl *function);

@@ -83,7 +83,7 @@ def main():
         "vector_alignment": (INCLUDE + 'static_assert(alignof(float3) == 4, "CUDA ABI");\n', False, "unproved SDK record ABI"),
         "vector_class_member": (INCLUDE + 'struct Container { float3 value; };\n', False, "unproved SDK record ABI"),
         "vector_typedef": (INCLUDE + 'typedef float3 Triplet; Triplet values[2];\n', False, "unproved SDK record ABI"),
-        "vector_template": (INCLUDE + 'template<class T> struct Container { T value; }; Container<float3> value;\n', False, "unproved retained dependent type observation"),
+        "vector_template": (INCLUDE + 'template<class T> struct Container { T value; }; Container<float3> value;\n', False, "unproved SDK record ABI 'float3'"),
         "vector_decltype": (INCLUDE + 'using Triplet = decltype(float3{}); Triplet value;\n', False, "unproved SDK record ABI"),
         "vector_decltype_member": (INCLUDE + 'using Scalar = decltype(float3{}.x); Scalar value;\n', False, "unproved SDK record ABI"),
         "vector_sizeof_pointer": (INCLUDE + 'static_assert(sizeof(float3*) == sizeof(void*), "pointer");\n', False, "unproved SDK record ABI"),

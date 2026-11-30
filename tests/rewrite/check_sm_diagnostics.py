@@ -93,8 +93,10 @@ def cases(clang_major):
     yield case('two_objects', local='cudaDeviceProp p{}, other{};', statement=PRINT.replace('p.minor', 'other.minor'))
     yield case('user_record', prefix='namespace project { struct cudaDeviceProp { int major, minor; }; }', local='project::cudaDeviceProp p{};')
     yield case('template_owner', owner='template<class T> void')
-    yield case('device_owner', owner='__device__ void')
-    yield case('global_owner', owner='__global__ void')
+    yield case('device_owner', owner='__device__ void',
+               expected=PRINT.replace('printf(', '::ascify::devicePrintf(', 1))
+    yield case('global_owner', owner='__global__ void',
+               expected=PRINT.replace('printf(', '::ascify::devicePrintf(', 1))
     yield case('lambda_owner', statement='auto f = [&]() { '+PRINT+'; }; f()')
     yield case('macro_format', prefix='#define FORMAT "SM %d.%d\\n"', statement=PRINT.replace('"SM %d.%d\\n"','FORMAT'))
     yield case('macro_suffix', prefix='#define SUFFIX "%d.%d\\n"', statement=PRINT.replace('"SM %d.%d\\n"','"SM " SUFFIX'))

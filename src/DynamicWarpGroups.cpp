@@ -13,6 +13,7 @@
 #include "clang/Basic/SourceManager.h"
 #include "clang/Basic/Builtins.h"
 #include "clang/Lex/Lexer.h"
+#include "llvm/Support/MathExtras.h"
 
 namespace ascify {
 // The stock SDK wraps cooperative_groups in an inline __v1 namespace;
@@ -801,6 +802,7 @@ bool ProveDynamicKernelAbiTails(ASTContext& context,const DynamicWarpGroupStats&
     const std::function<bool(SourceLocation)>& caller,
     const std::function<bool(llvm::StringRef,SourceLocation)>& macroFree,
     const std::function<bool(const CallExpr*)>& occupancy,
+    const std::function<bool(const DeclRefExpr*)>& graphHandle,
     std::vector<SourceLocation>& output,SourceLocation& bad,std::string& error) {
   auto& source=context.getSourceManager();std::vector<SourceLocation> staged;
   std::set<const FunctionDecl*> kernels;
@@ -832,11 +834,29 @@ bool ProveDynamicKernelAbiTails(ASTContext& context,const DynamicWarpGroupStats&
     return true;
   };
   for(const auto* function:dynamic.localFactoryFunctions) {
-    // Any literal main-file global kernel that uses the dynamic group
-    // factories needs the rendezvous metadata tail: the launch thunk
-    // delivers it through the appended default parameter, whatever the
-    // kernel's own parameter shapes are.
-    if(!function->hasAttr<CUDAGlobalAttr>()||function->getNumParams()<1)continue;
+    if (!function->hasAttr<CUDAGlobalAttr>()) continue;
+    // The CCEC stub counts user bytes, then 16 metadata bytes. It stores
+    // metadata at an 8-byte boundary. Complete precisely a trailing 4-byte
+    // hole for a proved scalar/pointer layout, including interior alignment.
+    uint64_t bytes = 0;
+    bool knownLayout = true;
+    for (const auto *param : function->parameters()) {
+      const auto type = param->getType();
+      if (type->isDependentType() ||
+          !(type->isArithmeticType() ||
+            (type->isPointerType() && !type->getPointeeType()->isFunctionType()))) {
+        knownLayout = false;
+        break;
+      }
+      const auto size = context.getTypeSizeInChars(type).getQuantity();
+      const auto align = context.getTypeAlignInChars(type).getQuantity();
+      if ((size != 4 && size != 8) || align != size) {
+        knownLayout = false;
+        break;
+      }
+      bytes = llvm::alignTo(bytes, static_cast<uint64_t>(align)) + size;
+    }
+    if (!knownLayout || bytes % 8 != 4) continue;
     const FunctionDecl* definition=nullptr;
     if(isa<CXXMethodDecl>(function)||function->getTemplatedKind()!=FunctionDecl::TK_NonTemplate||
         !function->getDeclContext()->getRedeclContext()->isTranslationUnit()||
@@ -975,6 +995,11 @@ bool ProveDynamicKernelAbiTails(ASTContext& context,const DynamicWarpGroupStats&
             launched.insert(cooperativeKernel->getCanonicalDecl());
         }
       }
+    }
+    if (!admitted && graphHandle(reference)) {
+      // The committed graph thunk performs a typed launch after the definition.
+      admitted = true;
+      launched.insert(cast<FunctionDecl>(reference->getDecl())->getCanonicalDecl());
     }
     if(!admitted) {
       // A device-side <<<>>> callee reference is queued for host replay by

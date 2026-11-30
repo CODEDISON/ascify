@@ -180,15 +180,6 @@ __SIMT_DEVICE_FUNCTIONS_DECL__ inline const char *deviceErrorString(
   return "ascify cdp device stub: no error";
 }
 
-// Device-side printf: the target's device compilation does not admit the
-// variadic formatting entry in inline device code. The samples use it for
-// failure-path diagnostics only (their acceptance gates read the final
-// verification output), so the stub preserves the call shape and the int
-// return while dropping the diagnostic text.
-__SIMT_DEVICE_FUNCTIONS_DECL__ inline int devicePrintfStub() {
-  return 0;
-}
-
 template <unsigned ID, typename... Args>
 __SIMT_DEVICE_FUNCTIONS_DECL__ inline void enqueue(
     unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by,
@@ -206,10 +197,8 @@ __SIMT_DEVICE_FUNCTIONS_DECL__ inline void enqueue(
   task.stream = reinterpret_cast<unsigned long long>(stream);
   task.nargs = sizeof...(Args);
   unsigned index = 0;
-  (void)std::initializer_list<unsigned long long>{
-      (task.args[index < kMaxArgs ? index : 0] =
-           detail_cdp::argBits(args), static_cast<unsigned long long>(0))...,
-      0ULL};
+  static_assert(sizeof...(Args) <= kMaxArgs, "CDP task argument capacity exceeded");
+  ((task.args[index++] = detail_cdp::argBits(args)), ...);
   for (unsigned tail = task.nargs > kMaxArgs ? kMaxArgs : task.nargs;
        tail < kMaxArgs; ++tail)
     task.args[tail] = 0u;

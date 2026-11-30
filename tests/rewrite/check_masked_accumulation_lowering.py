@@ -17,7 +17,7 @@ import time
 
 MASKED = "::ascify::detail::scalar_masked_add_assign_rne<"
 SAFE = "::ascify::detail::masked_accumulation_delta("
-OLD = "::ascify::detail::scalar_add_assign_rne<"
+OLD = re.compile(r"::ascify::detail::scalar_add_assign_rne(?:<[^>]+>)?\s*\(")
 REFUSED = {
     'extra_statement': 'scalar64 operands require builtin values and effect-free addresses/RHS',
     'narrow_width': 'scalar64 shuffle admits only width 32',
@@ -164,9 +164,9 @@ def main():
             elif item['expected'] == 'fallback':
                 assert result.returncode == 0 and count == safe == 0, (item['name'], result.stderr.decode())
                 if item['name'] == 'int_float_only':
-                    assert markers == [] and OLD not in text
+                    assert markers == [] and not OLD.search(text)
                 else:
-                    assert markers == ['0'] and OLD in text, 'Old scalar lowering did not remain available'
+                    assert markers == ['0'] and OLD.search(text), 'Old scalar lowering did not remain available'
             else:
                 assert result.returncode != 0 and not output.exists(), (item['name'], result.stderr.decode())
                 assert 'scalar64 boundary:' in result.stderr.decode() and REFUSED[item['name']] in result.stderr.decode()

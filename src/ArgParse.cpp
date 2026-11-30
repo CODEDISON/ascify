@@ -167,6 +167,9 @@ cl::opt<std::string> FrontendCompat("frontend-compat",
   cl::init("none"),
   cl::cat(ToolTemplateCategory));
 
+cl::opt<bool> DriverModule("driver-module",
+  cl::desc("Register typed launchers for this module's exported C-linkage kernels"),
+  cl::init(false), cl::cat(ToolTemplateCategory));
 cl::opt<bool> StandaloneDeviceExecutable("standalone-device-executable",
   cl::desc("Build one owned CANN executable with the recursive output bundle; grants only that fixed target's bounded aggregate inlining"),
   cl::init(false), cl::cat(ToolTemplateCategory));
@@ -217,6 +220,7 @@ const std::vector<std::string> ascifyOptions {
   std::string(AscifyAMAP.ArgStr),
   std::string(OptLocalHeaders.ArgStr),
   std::string(OptLocalHeadersRecursive.ArgStr),
+  std::string(DriverModule.ArgStr),
   std::string(StandaloneDeviceExecutable.ArgStr),
 };
 

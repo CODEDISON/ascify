@@ -11,7 +11,8 @@ using CUresult = aclError;
 #define CUDA_ERROR_INVALID_VALUE ACL_ERROR_RT_PARAM_INVALID
 
 using CUdevice = int32_t;
-using CUdeviceptr = void *;
+using CUdeviceptr = unsigned long long;
+static_assert(sizeof(CUdeviceptr) == sizeof(void *), "CUDA driver address width");
 using CUmemGenericAllocationHandle = void *;
 
 enum CUmemAllocationLocationType { CU_MEM_LOCATION_TYPE_DEVICE = 1 };
@@ -77,19 +78,21 @@ inline CUresult cuCtxGetDevice(CUdevice *device) {
   return CUDA_SUCCESS;
 }
 
-inline CUresult cuMemAddressReserve(void **ptr, size_t size,
-                                    size_t alignment, void *addr,
+inline CUresult cuMemAddressReserve(CUdeviceptr *ptr, size_t size,
+                                    size_t alignment, CUdeviceptr addr,
                                     unsigned flags) {
   (void)alignment; (void)addr; (void)flags;
   if (ptr == nullptr || size == 0) return CUDA_ERROR_INVALID_VALUE;
-  return static_cast<CUresult>(
-      aclrtMalloc(ptr, size, ACL_MEM_MALLOC_HUGE_FIRST));
+  void *address = nullptr;
+  const CUresult status = aclrtMalloc(&address, size, ACL_MEM_MALLOC_HUGE_FIRST);
+  if (status == CUDA_SUCCESS) *ptr = reinterpret_cast<CUdeviceptr>(address);
+  return status;
 }
 
-inline CUresult cuMemAddressFree(void *ptr, size_t size) {
+inline CUresult cuMemAddressFree(CUdeviceptr ptr, size_t size) {
   (void)size;
-  if (ptr == nullptr) return CUDA_ERROR_INVALID_VALUE;
-  return static_cast<CUresult>(aclrtFree(ptr));
+  if (ptr == 0) return CUDA_ERROR_INVALID_VALUE;
+  return static_cast<CUresult>(aclrtFree(reinterpret_cast<void *>(ptr)));
 }
 
 inline CUresult cuMemCreate(CUmemGenericAllocationHandle *handle,
@@ -106,7 +109,7 @@ inline CUresult cuMemCreate(CUmemGenericAllocationHandle *handle,
   return status;
 }
 
-inline CUresult cuMemMap(void *ptr, size_t size, size_t offset,
+inline CUresult cuMemMap(CUdeviceptr ptr, size_t size, size_t offset,
                          CUmemGenericAllocationHandle handle,
                          unsigned flags) {
   (void)ptr; (void)size; (void)offset; (void)flags;
@@ -114,12 +117,12 @@ inline CUresult cuMemMap(void *ptr, size_t size, size_t offset,
   return CUDA_SUCCESS;
 }
 
-inline CUresult cuMemUnmap(void *ptr, size_t size) {
+inline CUresult cuMemUnmap(CUdeviceptr ptr, size_t size) {
   (void)ptr; (void)size;
   return CUDA_SUCCESS;
 }
 
-inline CUresult cuMemSetAccess(void *ptr, size_t size,
+inline CUresult cuMemSetAccess(CUdeviceptr ptr, size_t size,
                                const void *descs, size_t count) {
   (void)ptr; (void)size; (void)descs; (void)count;
   return CUDA_SUCCESS;

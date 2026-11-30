@@ -172,7 +172,7 @@ class Proof {
   auto first=offset;while(first&&bytes[first-1]!='\n'&&bytes[first-1]!='\r')--first;
   auto last=offset;while(last<bytes.size()&&bytes[last]!='\n'&&bytes[last]!='\r')++last;
   const auto line=bytes.slice(first,last);
-  if(line.contains('\\')||line.contains("??/")||line.contains("/*"))return false;
+  if(line.contains('\\')||line.contains("?" "?/")||line.contains("/*"))return false;
   return std::regex_match(line.str(),std::regex(R"re(^[ \t]*#[ \t]*pragma[ \t]+(once|unroll([ \t]+[0-9]+)?)[ \t]*(//[^\r\n]*)?$)re"));
  }
  bool compilerCacheLinePragma(SourceLocation location,const std::set<std::string>& usedNames)const {
