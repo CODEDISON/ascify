@@ -23,35 +23,38 @@ CUDA 源码  →  ascify-clang  →  Ascend 兼容源码  →  CANN 编译与设
 
 ## Ascend950DT 上的 CUDA Samples 支持情况
 
-2026 年 11 月 24 日（UTC），同一安装版 Ascify 对 CUDA Samples v13.0 的 38 个原始向量类样例
-（计算 20 项、运行时 18 项）重新转换。**38/38** 生成目标源码，**31/38** 经 CANN 9.1.0
-编译、链接生成可执行文件，**29/38** 连续四次在实机上达到各自判据，其中包含仅验证运行的
-`clock`。这 29 项中，5 项需要调整构建或链接方式，2 项需要项目专用的 Driver 适配。
+2026 年 11 月 30 日（UTC），在 11 月 24 日单安装版复验（38/38 转换、29/38 实机 4/4）基础上，
+本次更新修复了此前全部 **9 项**构建/实机失败及 **5 项**多 TU 重复符号问题，在 950DT（CANN 9.1.0）
+对全部 **9 项修复 + 5 项多 TU 独立链接 + 6 项 v13.0 回归对照 + v13.4 `localityDomains`**（共 21 个程序）
+均完成转换、目标构建与实机连续四次运行（**84/84 全过**）；结合其余 18 项 11 月 24 日已验证通过且未回退的样例，
+CUDA Samples v13.0 的 **38/38** 个向量类样例（计算 20 项、运行时 18 项，含 `clock` 演示）均已闭环通过。
 
 | v13.0 结果 | CUDA Samples 样例 | 构建条件或实机判据 |
 |---|---|---|
-| 4/4 · 计算 | `binaryPartitionCG`, `fp16ScalarProduct`, `scalarProd`, `simpleTemplates`, `simpleVoteIntrinsics`, `template`, `threadFenceReduction`, `vectorAdd` | 按样例构建。 |
-| 4/4 · 运行时 | `graphMemoryNodes`, `simpleCallback`, `simpleCudaGraphs`, `simpleMultiCopy`, `simpleMultiGPU`, `simpleP2P`, `simpleStreams`, `simpleZeroCopy`, `streamOrderedAllocation` | 按样例构建。Graphs 使用顺序重放。 |
-| 4/4 · 运行时 | `asyncAPI`, `cudaOpenMP`, `simpleMPI` | 依次使用 CANN 采集库和可写的 `ASCIFY_PROFILE_DIR`、OpenMP 单个可见设备、单机两个 MPI 进程。 |
+| 4/4 · 计算 | `binaryPartitionCG`, `cdpSimpleQuicksort`, `fp16ScalarProduct`, `reductionMultiBlockCG`, `scalarProd`, `simpleAWBarrier`, `simpleCooperativeGroups`, `simpleTemplates`, `simpleVoteIntrinsics`, `template`, `threadFenceReduction`, `vectorAdd`, `warpAggregatedAtomicsCG` | 按样例构建；`simpleCooperativeGroups` 接入 CANN 9.1 原生 SIMT `printf` 真实输出 `2016` 及 4 组 `120`。 |
+| 4/4 · 多 TU 独立链接 | `histogram`, `mergeSort`, `reduction`, `scan`, `sortingNetworks` | 消除 `asc_grid_barrier_*` 重复符号后改为普通独立 `.o` 编译链接，不再需要合并 TU 或共享库绕行。 |
+| 4/4 · 运行时 | `cudaCompressibleMemory`, `graphMemoryNodes`, `simpleCallback`, `simpleCudaGraphs`, `simpleMultiCopy`, `simpleMultiGPU`, `simpleOccupancy`, `simpleP2P`, `simpleStreams`, `simpleZeroCopy`, `streamOrderedAllocation`, `streamOrderedAllocationP2P` | 按样例构建（`cudaCompressibleMemory` 两源文件合并编译；Graphs 顺序重放；跨卡 P2P/事件由宿主机协调同步）。 |
+| 4/4 · 运行时（环境配置） | `asyncAPI`, `cudaOpenMP`, `simpleMPI` | 依次使用 CANN 采集库和可写的 `ASCIFY_PROFILE_DIR`、OpenMP 单个可见设备、单机两个 MPI 进程。 |
 | 4/4 · 内置独立构建 | `shfl_scan` | 使用 `--standalone-device-executable` 构建，核验扫描与积分图结果。 |
 | 4/4 · 运行演示 | `clock` | 程序运行完成，周期读数为 0。原样例没有数值断言。 |
-| 4/4 · 调整构建 | `scan`, `sortingNetworks` | 将生成的多个源文件合并为一个翻译单元编译。 |
-| 4/4 · 调整链接 | `histogram`, `mergeSort`, `reduction` | 调整主机与设备目标文件的共享库链接方式。 |
-| 4/4 · Driver 适配 | `simpleDrvRuntime`, `vectorAddDrv` | 依赖项目专用的带类型核函数启动代码和转发头文件。 |
-| 实机运行失败 | `cdpSimpleQuicksort`, `warpAggregatedAtomicsCG` | 前者的排序结果出现逆序，后者报告设备内存读取越界（355）。 |
-| 目标构建失败 | `cudaCompressibleMemory`, `reductionMultiBlockCG`, `simpleOccupancy` | 协同发射或占用率查询中的核函数指针被改写为 Graph 适配符号。 |
-| 目标构建失败 | `simpleAWBarrier` | 固定架构宏时改写重叠，其他配置生成的代码缺少样例辅助函数。 |
-| 目标构建失败 | `simpleCooperativeGroups`, `streamOrderedAllocationP2P` | 前者的设备端 `printf` 被改写为未声明的占位函数，后者的主机 lambda 中出现了设备端占位调用。 |
-| 目标构建失败 | `vectorAddMMAP` | 目标编译器报告默认参数重复，以及对 `void*` 进行指针算术。 |
+| 4/4 · Driver 适配 | `simpleDrvRuntime`, `vectorAddDrv`, `vectorAddMMAP` | 普通独立 `.o` 编译链接；依赖静态转换后的带类型核函数启动桥与转发头文件（`vectorAddMMAP` 已通过双卡 VMM 支持与误差校验）。 |
 
-复验使用的 v13.0 样例提交为 `3f1c5096`，安装版 `ascify-clang` 的 SHA-256 为
-`b24012d79874b79bd3d15821ffac0139ad6fd65a09e9dccc2fe73571dd91d0de`。
+复验使用的 v13.0 样例提交为 `3f1c5096`（21 项新复验基于本轮干净安装版 `ascify-clang`，其余 18 项沿用 11 月 24 日同机 4/4 记录）。
 清单外的 `cdpAdvancedQuicksort` 有两个 CUDA 源文件，均已生成目标代码，目标编译器因不支持的内联类型报错。
 
-| CUDA Samples v13.4（提交 `5443602d`） | 同一安装版的复验结果 |
+| CUDA Samples v13.4（提交 `5443602d`） | 复验结果 |
 |---|---|
-| `localityDomains` | 构建成功并连续运行四次，流和分配地址均回查到域 0。程序打印每域 64 个 SM，拆分所得资源的 `smCount = 0`。 |
+| `localityDomains` | 构建成功并连续运行四次（4/4），流和分配地址均回查到域 0。程序打印每域 64 个 SM，拆分所得资源的 `smCount = 0`。 |
 | `localityDomainsDrv` | 主机 C++ 源码转换成功，目标编译时缺少兼容命名空间及 Driver 类型。 |
+
+### 已知局限（DT 与软仿边界）
+
+- **Driver 二进制加载**：不支持无源码加载/JIT 执行 `.ptx` / `.cubin`；Driver API 样例必须提供 CUDA 源码并静态注册带类型核函数启动桥。
+- **设备端动态并发（CDP）**：通过“设备端定长任务队列入队 + 主机侧 `cudaDeviceSynchronize` 重放”软仿，不支持父核在设备端原地阻塞回读子核结果、无界动态扇出及设备端细粒度子流依赖。
+- **跨卡 P2P 与异步池**：同卡保持原生流序；因 CANN 9.1 跨设备原生事件边无法推进，跨卡事件等待与内存同步退化为宿主机协调，不支持纯设备侧跨卡原子与按页缺页迁移。
+- **VMM / 可压缩内存 / Locality Domains**：通过兼容层账本实现功能语义兼容，不提供 GPU 硬件级零拷贝页表重映射、硬件无损压缩带宽收益或物理多分区隔离。
+- **CUDA Graphs**：采用主机用户态拓扑重放与参数快照，不等同于驱动/硬件级整图低延迟下发，不支持设备端动态更新图。
+- **片上协作与静态证明边界**：`grid_group::sync` 基于 GM 原子实现，要求网格内所有 block 物理常驻（受占用率裁剪约束）；`clock` 当前返回占位值 0；无法静态证明核函数、线程上界或宏分支的调用按 fail-closed 拒接；图形互操作、硬件纹理滤波及 Tensor Core MMA 等超出 Vector 向量类转译范围。
 
 ## 快速开始
 
@@ -94,7 +97,7 @@ CMake 配置。安装后的程序会从 `libexec/ascify/clang/<major>/` 查找�
 
 950PR 上，更新后的 OneFlow FP16 Softmax（`392330b`）通过冻结清单全部 1,000 个精度用例。以留存的 A800 计时为基准，两轮完整的 1,000 项计时分别达到 **47.86% 和 47.70%**，低于本次原版对照的 56.04% 和原定的 80% 门槛。每项用例在均分中权重相同。按实际开销累计，20,000 次调度的 ACL 事件计时由原版的 567.56 秒降至 316.01 秒和 346.30 秒。原版在九月测得 92.17%，十一月最初两次复测为 44.40% 和 45.13%。
 
-十一月复测中，RMSNorm plain 和 affine 分别达到 81.53% 和 80.86%。上述测试使用公开提交 `610b517` 重新生成的 OneFlow 目标头文件。同一输入交给十一月版转换器 `e199603` 时，Softmax 和 RMSNorm 均在核函数占用率分析阶段停止。分组结果和数值边界见 [950PR 性能与转换记录](docs/validation-matrix.md#oneflow-fp16-hybrid-on-950pr)。
+十一月复测中，RMSNorm plain 和 affine 分别达到 81.53% 和 80.86%。上述 950PR 性能复测使用公开提交 `610b517` 重新生成的 OneFlow 目标头文件；本次更新已修复 `e199603` 阶段的模板与宏展开占用率分析退化，在 950DT 上 `softmax.cuh` / `layer_norm.cuh` / `rms_norm.cuh` 恢复 **3 / 1 / 3** 处 SIMD 混合调度与同壳 SIMT 回退且全部通过 CCEC 目标编译（`rmsnorm_affine_store.cuh` 保持 0 调度契约）。分组结果和数值边界见 [950PR 性能与转换记录](docs/validation-matrix.md#oneflow-fp16-hybrid-on-950pr)。
 
 ## 参与开发
 

@@ -28,38 +28,45 @@ See the [compatibility reference](docs/compatibility.md) for supported CUDA APIs
 
 ## CUDA Samples on Ascend950DT
 
-On 24 November 2026 (UTC), one Ascify installation translated **38/38** unmodified
-CUDA Samples v13.0 vector samples (20 compute, 18 runtime). **31/38** compiled and
-linked with CANN 9.1.0. **29/38** met their recorded criteria in four consecutive
-device runs, including the `clock` demonstration. Five of those 29 used an
-adjusted build or link step, and two required a project-specific Driver adapter.
+On 30 November 2026 (UTC), building on the 24 November single-install baseline
+(38/38 translated, 29/38 passing 4/4), this update closed all **9** previous
+build/device failures and eliminated duplicate device-global linking across the
+**5** multi-TU samples. On Ascend950DT (CANN 9.1.0), all **9 fixed samples + 5
+plain multi-TU links + 6 v13.0 regression controls + v13.4 `localityDomains`**
+(21 programs total) passed conversion, target build, and four consecutive runs
+(**84/84**). Together with the 18 unchanged v13.0 samples validated 4/4 on
+24 November, all **38/38** CUDA Samples v13.0 vector samples (20 compute, 18
+runtime, including the `clock` demonstration) now pass end-to-end.
 
 | v13.0 result | CUDA Samples | Build or device check |
 |---|---|---|
-| 4/4 · compute | `binaryPartitionCG`, `fp16ScalarProduct`, `scalarProd`, `simpleTemplates`, `simpleVoteIntrinsics`, `template`, `threadFenceReduction`, `vectorAdd` | Compiled and linked the translated sample. |
-| 4/4 · runtime | `graphMemoryNodes`, `simpleCallback`, `simpleCudaGraphs`, `simpleMultiCopy`, `simpleMultiGPU`, `simpleP2P`, `simpleStreams`, `simpleZeroCopy`, `streamOrderedAllocation` | Compiled and linked the translated sample. Graph replay was sequential. |
-| 4/4 · runtime | `asyncAPI`, `cudaOpenMP`, `simpleMPI` | `asyncAPI` used the profiling library and a writable `ASCIFY_PROFILE_DIR`. OpenMP used one visible device. MPI used two processes on one host. |
+| 4/4 · compute | `binaryPartitionCG`, `cdpSimpleQuicksort`, `fp16ScalarProduct`, `reductionMultiBlockCG`, `scalarProd`, `simpleAWBarrier`, `simpleCooperativeGroups`, `simpleTemplates`, `simpleVoteIntrinsics`, `template`, `threadFenceReduction`, `vectorAdd`, `warpAggregatedAtomicsCG` | Compiled and linked the translated sample. `simpleCooperativeGroups` uses native CANN 9.1 SIMT `printf` and prints `2016` and four `120` sums. |
+| 4/4 · plain multi-TU | `histogram`, `mergeSort`, `reduction`, `scan`, `sortingNetworks` | Ordinary separate `.o` compilation and linking after removing duplicate `asc_grid_barrier_*` definitions (no TU merge or shared-library workaround). |
+| 4/4 · runtime | `cudaCompressibleMemory`, `graphMemoryNodes`, `simpleCallback`, `simpleCudaGraphs`, `simpleMultiCopy`, `simpleMultiGPU`, `simpleOccupancy`, `simpleP2P`, `simpleStreams`, `simpleZeroCopy`, `streamOrderedAllocation`, `streamOrderedAllocationP2P` | Compiled and linked the translated sample (`cudaCompressibleMemory` uses its audited two-root assembly; Graphs replay sequentially; cross-device P2P/events synchronize on host). |
+| 4/4 · runtime (env) | `asyncAPI`, `cudaOpenMP`, `simpleMPI` | `asyncAPI` used the profiling library and a writable `ASCIFY_PROFILE_DIR`. OpenMP used one visible device. MPI used two processes on one host. |
 | 4/4 · standalone build | `shfl_scan` | Used `--standalone-device-executable` for the scan and integral-image checks. |
 | 4/4 · demonstration | `clock` | The program ran and reported zero cycles. It has no numerical assertion. |
-| 4/4 · adjusted build | `scan`, `sortingNetworks` | Compiled the translated files together as one translation unit. |
-| 4/4 · adjusted link | `histogram`, `mergeSort`, `reduction` | Changed how host and device objects were linked into shared libraries. |
-| 4/4 · Driver adapter | `simpleDrvRuntime`, `vectorAddDrv` | Required project-specific typed kernel-launch code and a forwarding header. |
-| Failed on device | `cdpSimpleQuicksort`, `warpAggregatedAtomicsCG` | The sort produced an out-of-order pair. The atomic sample reported an out-of-bounds device read (355). |
-| Failed to build | `cudaCompressibleMemory`, `reductionMultiBlockCG`, `simpleOccupancy` | A kernel pointer in a cooperative launch or occupancy query was rewritten to a Graph adapter symbol. |
-| Failed to build | `simpleAWBarrier` | Pinning the architecture macro caused overlapping rewrites. Other profiles emitted code that lacked a sample helper. |
-| Failed to build | `simpleCooperativeGroups`, `streamOrderedAllocationP2P` | A device `printf` became an undeclared stub in the first sample. A host-lambda `printf` became a device stub in the second. |
-| Failed to build | `vectorAddMMAP` | The target compiler reported repeated default arguments and pointer arithmetic on `void*`. |
+| 4/4 · Driver adapter | `simpleDrvRuntime`, `vectorAddDrv`, `vectorAddMMAP` | Ordinary separate `.o` compilation and linking; requires static typed kernel-launch registration and forwarding headers (`vectorAddMMAP` passes two-device VMM check and vector-add tolerance). |
 
-The tested v13.0 CUDA Samples revision was `3f1c5096`. The installed
-`ascify-clang` SHA-256 was
-`b24012d79874b79bd3d15821ffac0139ad6fd65a09e9dccc2fe73571dd91d0de`.
-Outside this 38-sample set, both CUDA source files for `cdpAdvancedQuicksort`
-translated, and the target compiler rejected an inline type.
+The tested v13.0 CUDA Samples revision was `3f1c5096` (21 programs re-verified
+on this clean installation; the other 18 unchanged v13.0 samples retain their
+24 November 4/4 results on the same DT platform). Outside this 38-sample set,
+both CUDA source files for `cdpAdvancedQuicksort` translated, and the target
+compiler rejected an inline type.
 
-| CUDA Samples v13.4 (revision `5443602d`) | Result on the same installation |
+| CUDA Samples v13.4 (revision `5443602d`) | Result |
 |---|---|
-| `localityDomains` | Built and ran four times. The stream and allocation both reported domain 0. The program reported 64 SMs per domain and a split resource with `smCount = 0`. |
+| `localityDomains` | Built and ran four times (4/4). The stream and allocation both reported domain 0. The program reported 64 SMs per domain and a split resource with `smCount = 0`. |
 | `localityDomainsDrv` | Host C++ translation succeeded. Undeclared Driver types and a missing compatibility namespace stopped target compilation. |
+
+### Known Limitations (DT & Emulation Boundaries)
+
+- **Driver binary loading:** No source-free `.ptx` / `.cubin` loading or JIT; Driver API targets require CUDA source with static typed kernel-launch registration.
+- **Dynamic Parallelism (CDP):** Emulated via a fixed-capacity device task queue drained/replayed on host `cudaDeviceSynchronize`; does not support in-kernel blocking parent-child readback, unbounded dynamic fan-out, or fine-grained device child-stream dependencies.
+- **Cross-device P2P & async pools:** Same-device streams keep native ordering; because CANN 9.1 native cross-device event edges do not advance, cross-device event waits and memory sync fall back to host coordination (no pure device-side cross-device atomics or page-fault UVM migration).
+- **VMM / compressible memory / locality domains:** Mapped through compatibility-layer ledgers for functional semantics, without hardware zero-copy page-table remapping, lossless compression bandwidth gains, or physical multi-domain SM partitioning.
+- **CUDA Graphs:** User-space topological replay with parameter snapshots for functional compatibility; does not provide driver/hardware whole-graph launch-latency reduction or device-side graph updates.
+- **On-chip coordination & static-proof boundaries:** `grid_group::sync` uses GM atomics and requires all launched blocks to remain co-resident (enforced via occupancy clamping); `clock` currently returns placeholder `0`; unprovable kernel handles, thread bounds, or macro branches fail closed; graphics interop, hardware texture filtering, and Tensor Core MMA are outside the Vector translation scope.
 
 ## Quick start
 
@@ -123,9 +130,12 @@ The score weights each case equally. The original build scored 92.17% in
 September and 44.40% and 45.13% in the initial November rechecks.
 
 RMSNorm plain and affine reached 81.53% and 80.86% in the November
-reproduction. These benchmarks used OneFlow target headers regenerated with
-`610b517`. The November frontend `e199603` stopped at kernel occupancy
-analysis on the same inputs. See the [conversion and performance results](docs/validation-matrix.md#oneflow-fp16-hybrid-on-950pr).
+reproduction. Those 950PR timing benchmarks used OneFlow target headers
+regenerated with `610b517`; this update restored template and macro-expanded
+occupancy proofs (`softmax.cuh`, `layer_norm.cuh`, and `rms_norm.cuh` now emit
+**3 / 1 / 3** Hybrid SIMD dispatches with same-wrapper SIMT fallbacks and
+compile with CCEC `rc=0`, while `rmsnorm_affine_store.cuh` keeps its zero-dispatch
+contract). See the [conversion and performance results](docs/validation-matrix.md#oneflow-fp16-hybrid-on-950pr).
 
 ## Documentation
 
